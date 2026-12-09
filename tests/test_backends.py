@@ -144,7 +144,8 @@ class ExtractRunTests(unittest.TestCase):
             record = json.loads(marker.read_text())
             self.assertEqual(record["episode_id"], "ep1")
             self.assertEqual(record["response_head"], reply)
-            self.assertEqual(record["model"], "fake-model")
+            self.assertNotIn("model", record)
+            self.assertNotIn("effort", record)
 
     def test_marked_empty_episode_is_skipped_until_retry(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

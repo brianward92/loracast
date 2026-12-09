@@ -156,6 +156,14 @@ reasoning effort and applies to the `cli` backend only. `--parallel`
 (default 4) and `--timeout` (default 600 seconds) control concurrency and the
 per-episode time budget.
 
+Successful extraction records the requested model, backend, effort setting,
+UTC write time, and SHA-256 of the packaged extraction prompt. Successful
+rows store these under `source`, and dataset builds carry them through.
+Empty-output markers record the episode and response excerpt.
+The recorded model may be an alias. For reproducible scheduled runs, pass an
+explicit model version with `--model`. Older rows with fewer provenance fields
+remain readable.
+
 Extraction is idempotent: one output file per episode, and an episode that
 already has one is skipped, so a re-run does not spend quota twice. An
 episode whose reply contains no usable pairs gets no output file. It gets a

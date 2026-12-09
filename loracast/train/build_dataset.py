@@ -57,6 +57,7 @@ def build_podcast_examples(
                 {
                     "messages": row["messages"],
                     "source": {
+                        **(row.get("source") or {}),
                         "kind": "podcast",
                         "example_id": example_id,
                         "podcast_slug": podcast_slug,

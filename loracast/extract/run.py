@@ -11,6 +11,7 @@ parallel via a thread pool.
 from __future__ import annotations
 
 import concurrent.futures as cf
+import hashlib
 import json
 import os
 import sqlite3
@@ -143,6 +144,16 @@ def extract_one(
     response = backend.complete(build_prompt(spec, episode, transcript), timeout_s)
     pairs = parse_pairs(response)
 
+    provenance = {
+        "podcast_slug": episode["podcast_slug"],
+        "episode_id": episode["episode_id"],
+        "backend": backend.name,
+        "model": getattr(backend, "model", None),
+        "effort": getattr(backend, "effort", None),
+        "prompt_sha256": hashlib.sha256(spec.encode("utf-8")).hexdigest(),
+        "written_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+
     out_path = Path(episode["output_path"])
     marker = Path(
         episode.get("empty_marker")
@@ -157,13 +168,11 @@ def extract_one(
         marker.write_text(
             json.dumps(
                 {
-                    "backend": getattr(backend, "name", None),
-                    "episode_id": episode["episode_id"],
-                    "model": getattr(backend, "model", None),
-                    "podcast_slug": episode["podcast_slug"],
+                    "episode_id": provenance["episode_id"],
+                    "podcast_slug": provenance["podcast_slug"],
+                    "written_at": provenance["written_at"],
                     "response_chars": len(response),
                     "response_head": response[:2000],
-                    "written_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 },
                 indent=2,
                 sort_keys=True,
@@ -179,11 +188,7 @@ def extract_one(
     with tmp_path.open("w", encoding="utf-8") as handle:
         for pair in pairs:
             record = dict(pair)
-            record["source"] = {
-                "podcast_slug": episode["podcast_slug"],
-                "episode_id": episode["episode_id"],
-                "model": getattr(backend, "model", None),
-            }
+            record["source"] = provenance
             handle.write(json.dumps(record, ensure_ascii=True, sort_keys=True) + "\n")
     os.replace(tmp_path, out_path)
     if marker.exists():
