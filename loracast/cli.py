@@ -70,6 +70,41 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
 
+    extract.add_argument(
+        "--run-id", default=None, help="Run identifier recorded on every output."
+    )
+
+    catalog = subparsers.add_parser(
+        "catalog",
+        help="Index every extraction by episode and model configuration.",
+    )
+    catalog.add_argument(
+        "action",
+        choices=["sync", "report", "backfill", "purge-archive"],
+        help=(
+            "sync: rebuild catalog.sqlite3 from the files. report: write a QA "
+            "report. backfill: re-extract production episodes made by "
+            "--replace-model with the configuration given. purge-archive: delete "
+            "a fully replaced podcast's archived files."
+        ),
+    )
+    catalog.add_argument("--backend", choices=["cli", "api"], default="cli")
+    catalog.add_argument("--model", default=None, help="Target model.")
+    catalog.add_argument("--effort", default=None, help="Target reasoning effort.")
+    catalog.add_argument(
+        "--replace-model", default=None, help="Model whose production files to replace."
+    )
+    catalog.add_argument("--podcast", default=None, help="purge-archive: podcast slug.")
+    catalog.add_argument("--limit", type=int, default=10)
+    catalog.add_argument("--parallel", type=int, default=4)
+    catalog.add_argument("--timeout", type=int, default=600)
+    catalog.add_argument("--run-id", default=None)
+    catalog.add_argument(
+        "--out-dir",
+        default=None,
+        help="report: directory for dated reports (default $LORACAST_DATA/reports/catalog).",
+    )
+
     train = subparsers.add_parser(
         "train", help="Build the dataset and fine-tune a LoRA adapter (mlx-lm)."
     )
@@ -135,6 +170,52 @@ def main() -> None:
         eval_score.main()
         return
 
+    if args.command == "catalog":
+        from . import catalog
+
+        podcasts = data_root() / "podcasts"
+        state_db = podcasts / "state.sqlite3"
+        if args.action == "sync":
+            result = catalog.sync(podcasts, state_db)
+        elif args.action == "report":
+            if not args.model:
+                raise SystemExit("report needs --model (the target configuration)")
+            print(
+                catalog.report(
+                    podcasts,
+                    catalog.target_key(args.model, args.backend, args.effort),
+                    args.replace_model,
+                    Path(args.out_dir) if args.out_dir
+                    else data_root() / "reports" / "catalog",
+                )
+            )
+            return
+        elif args.action == "backfill":
+            if not (args.model and args.replace_model):
+                raise SystemExit("backfill needs --model and --replace-model")
+            from .extract.backends import get_backend
+
+            result = catalog.backfill(
+                backend=get_backend(args.backend, args.model, args.effort),
+                podcasts=podcasts,
+                state_db=state_db,
+                replace_model=args.replace_model,
+                limit=args.limit,
+                parallel=args.parallel,
+                timeout_s=args.timeout,
+                run_id=args.run_id,
+            )
+            print(json.dumps(result, indent=2, sort_keys=True))
+            if result["episodes"] and not result["replaced"]:
+                raise SystemExit("backfill replaced nothing; see the errors above")
+            return
+        else:
+            if not (args.replace_model and args.podcast):
+                raise SystemExit("purge-archive needs --replace-model and --podcast")
+            result = catalog.purge_archive(podcasts, args.replace_model, args.podcast)
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return
+
     if args.command == "extract":
         from .extract.backends import get_backend
         from .extract.run import run_extract
@@ -149,6 +230,7 @@ def main() -> None:
             parallel=args.parallel,
             timeout_s=args.timeout,
             retry_empty=args.retry_empty,
+            run_id=args.run_id,
         )
         print(json.dumps(stats, indent=2, sort_keys=True))
         # No episode produced a pair, so the cause is systemic rather than a

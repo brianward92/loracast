@@ -1,0 +1,136 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+from loracast import catalog
+from loracast.ingest.db import connect
+
+
+class FakeBackend:
+    name = "cli"
+    model = "new-model"
+    effort = "high"
+
+    def __init__(self, response: str) -> None:
+        self.response = response
+
+    def complete(self, prompt: str, timeout_s: int) -> str:
+        return self.response
+
+
+def _pair(question: str = "Why X?", answer: str = "Because Y.") -> dict:
+    return {
+        "messages": [
+            {"role": "user", "content": question},
+            {"role": "assistant", "content": answer},
+        ]
+    }
+
+
+class CatalogTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.podcasts = Path(self._tmp.name)
+        self.state_db = self.podcasts / "state.sqlite3"
+        with connect(self.state_db) as conn:
+            for episode_id, pod, published in [
+                ("a1", "pod-a", "2024-05-01T00:00:00+00:00"),
+                ("a2", "pod-a", "2025-05-01T00:00:00+00:00"),
+                ("b1", "pod-b", "2025-06-01T00:00:00+00:00"),
+            ]:
+                transcript = self.podcasts / f"{episode_id}.txt"
+                transcript.write_text("A substantive discussion.\n")
+                conn.execute(
+                    "INSERT INTO episodes (episode_id, podcast_slug, title, episode_url, "
+                    "published_at, pull_status, transcript_path) "
+                    "VALUES (?, ?, 'Ep', 'https://example.com', ?, 'transcript_ready', ?)",
+                    (episode_id, pod, published, str(transcript)),
+                )
+        self._write("training_examples/pod-a/a1.jsonl", "old-model")
+        self._write("training_examples/pod-a/a2.jsonl", "old-model")
+        self._write("training_examples/pod-b/b1.jsonl", "big-model[1m]", effort="low")
+        self._write("extraction_versions/v1/batch/pod-b/b1.jsonl", "other-model")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _write(self, rel: str, model: str, effort: str | None = None) -> None:
+        path = self.podcasts / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        source = {"model": model, "effort": effort}
+        path.write_text(json.dumps({**_pair(), "source": source}) + "\n")
+
+    def _query(self, sql: str, params: tuple = ()) -> list:
+        with sqlite3.connect(catalog.catalog_path(self.podcasts)) as conn:
+            return conn.execute(sql, params).fetchall()
+
+    def test_sync_indexes_roles_configs_and_sequence(self) -> None:
+        stats = catalog.sync(self.podcasts, self.state_db)
+        self.assertEqual(stats["files"], 4)
+        self.assertEqual(stats["unknown_episodes"], 0)
+        roles = dict(self._query("SELECT role, COUNT(*) FROM extractions GROUP BY role"))
+        self.assertEqual(roles, {"prod": 3, "version": 1})
+        ctx = self._query("SELECT model, context, effort FROM configs WHERE model = 'big-model'")
+        self.assertEqual(ctx, [("big-model", "1m", "low")])
+        seq = dict(self._query("SELECT episode_id, seq FROM episodes WHERE podcast_slug = 'pod-a'"))
+        self.assertEqual(seq, {"a1": 1, "a2": 2})
+        self.assertEqual(self._query("SELECT COUNT(*) FROM pairs")[0][0], 4)
+
+    def test_backfill_replaces_newest_first_and_archives(self) -> None:
+        backend = FakeBackend(json.dumps(_pair("New?", "New.")))
+        stats = catalog.backfill(
+            backend, self.podcasts, self.state_db, "old-model",
+            limit=1, parallel=1, timeout_s=10, run_id="r1",
+        )
+        self.assertEqual(stats["replaced"], 1)
+        self.assertEqual(stats["cells"], ["pod-a/2025"])
+        prod = self.podcasts / "training_examples/pod-a/a2.jsonl"
+        self.assertEqual(json.loads(prod.read_text())["source"]["model"], "new-model")
+        self.assertTrue((self.podcasts / "archive/old-model/pod-a/a2.jsonl").exists())
+        runs = self._query("SELECT run_id, recorded FROM runs WHERE run_id = 'r1'")
+        self.assertEqual(runs, [("r1", 1)])
+
+        with self.assertRaises(SystemExit):
+            catalog.purge_archive(self.podcasts, "old-model", "pod-a")
+        catalog.backfill(
+            backend, self.podcasts, self.state_db, "old-model",
+            limit=5, parallel=1, timeout_s=10,
+        )
+        result = catalog.purge_archive(self.podcasts, "old-model", "pod-a")
+        self.assertEqual(result["deleted"], 2)
+
+    def test_empty_reply_parks_episode_and_keeps_production(self) -> None:
+        stats = catalog.backfill(
+            FakeBackend("no pairs here"), self.podcasts, self.state_db, "old-model",
+            limit=1, parallel=1, timeout_s=10,
+        )
+        self.assertEqual(stats["empty"], 1)
+        prod = self.podcasts / "training_examples/pod-a/a2.jsonl"
+        self.assertEqual(json.loads(prod.read_text())["source"]["model"], "old-model")
+        again = catalog.backfill(
+            FakeBackend(json.dumps(_pair())), self.podcasts, self.state_db, "old-model",
+            limit=1, parallel=1, timeout_s=10,
+        )
+        self.assertEqual(again["cells"], ["pod-a/2024"])
+
+    def test_report_names_clean_from_date(self) -> None:
+        catalog.backfill(
+            FakeBackend(json.dumps(_pair())), self.podcasts, self.state_db, "old-model",
+            limit=5, parallel=1, timeout_s=10,
+        )
+        conn = sqlite3.connect(catalog.catalog_path(self.podcasts))
+        conn.row_factory = sqlite3.Row
+        target_id = conn.execute("SELECT config_id FROM configs WHERE model = 'new-model'").fetchone()[0]
+        # b1 (newest) is still on big-model, so nothing is clean yet.
+        self.assertIsNone(catalog.clean_from(conn, target_id))
+        conn.close()
+        text = catalog.report(self.podcasts, ("new-model", "", "cli", "high", "x"), "old-model", None)
+        self.assertIn("Archived files ready to purge (podcast fully replaced): pod-a (2)", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

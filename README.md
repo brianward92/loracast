@@ -157,9 +157,10 @@ reasoning effort and applies to the `cli` backend only. `--parallel`
 per-episode time budget.
 
 Successful extraction records the requested model, backend, effort setting,
-UTC write time, and SHA-256 of the packaged extraction prompt. Successful
-rows store these under `source`, and dataset builds carry them through.
-Empty-output markers record the episode and response excerpt.
+run ID (`--run-id`), UTC start and write times, and SHA-256 of the packaged
+extraction prompt. Successful rows store these under `source`, and dataset
+builds carry them through. Empty-output markers record the same fields plus
+the start of the reply.
 The recorded model may be an alias. For reproducible scheduled runs, pass an
 explicit model version with `--model`. Older rows with fewer provenance fields
 remain readable.
@@ -170,6 +171,37 @@ episode whose reply contains no usable pairs gets no output file. It gets a
 `<episode_id>.empty.json` marker that keeps the start of the reply, and it is
 skipped until you pass `--retry-empty`. A run in which no episode produces a
 pair exits non-zero, unless it dispatched a single episode.
+
+## Catalog
+
+`loracast catalog sync` indexes every extraction on disk into
+`$LORACAST_DATA/podcasts/catalog.sqlite3`: one row per episode (with its
+publish-order number and year), per configuration (model, context size,
+backend, effort, prompt hash), per run (start and end times), per extraction,
+and per Q&A pair. The JSONL files stay the source of truth; sync rebuilds the
+index from them in about a second, so it never drifts. It reads three trees:
+
+| Directory | Role |
+|---|---|
+| `training_examples/` | Production: one extraction per episode, used by `train` |
+| `extraction_versions/` | Side-by-side extractions kept for comparison |
+| `archive/<model>/` | Production files a backfill replaced |
+
+`loracast catalog report --model M --effort E [--replace-model R]` writes a
+QA report to `$LORACAST_DATA/reports/catalog/`: coverage, extractions by
+configuration, a podcast-by-configuration grid, the date from which every
+episode is in the target configuration, and the backfill backlog by
+(podcast, year).
+
+`loracast catalog backfill --model M --effort E --replace-model R --limit 10`
+re-extracts production episodes made by model `R` with the target
+configuration. It finishes the podcast with the smallest backlog first,
+newest year first. A new extraction lands in `staging/` and replaces the
+production file only when it has pairs; the old file moves to `archive/R/`.
+An empty reply leaves production alone and parks the episode in `staging/`.
+`loracast catalog purge-archive --replace-model R --podcast P` deletes a
+podcast's archived files, and refuses while any of its production files still
+come from `R`.
 
 ## Training
 

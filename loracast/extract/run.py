@@ -136,11 +136,24 @@ def parse_pairs(text: str) -> list[dict]:
     return pairs[:MAX_PAIRS_PER_EPISODE]
 
 
+def utc_now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def default_run_id(kind: str = "extract") -> str:
+    return f"{kind}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
+
+
 def extract_one(
-    backend: ExtractorBackend, spec: str, episode: dict, timeout_s: int
+    backend: ExtractorBackend,
+    spec: str,
+    episode: dict,
+    timeout_s: int,
+    run_id: str | None = None,
 ) -> tuple[str, int]:
     """Extract one episode; write its JSONL. Returns (episode_id, pair_count)."""
     transcript = Path(episode["transcript_path"]).read_text()
+    started_at = utc_now()
     response = backend.complete(build_prompt(spec, episode, transcript), timeout_s)
     pairs = parse_pairs(response)
 
@@ -151,7 +164,9 @@ def extract_one(
         "model": getattr(backend, "model", None),
         "effort": getattr(backend, "effort", None),
         "prompt_sha256": hashlib.sha256(spec.encode("utf-8")).hexdigest(),
-        "written_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "run_id": run_id,
+        "started_at": started_at,
+        "written_at": utc_now(),
     }
 
     out_path = Path(episode["output_path"])
@@ -168,9 +183,7 @@ def extract_one(
         marker.write_text(
             json.dumps(
                 {
-                    "episode_id": provenance["episode_id"],
-                    "podcast_slug": provenance["podcast_slug"],
-                    "written_at": provenance["written_at"],
+                    **provenance,
                     "response_chars": len(response),
                     "response_head": response[:2000],
                 },
@@ -205,8 +218,10 @@ def run_extract(
     parallel: int = 4,
     timeout_s: int = DEFAULT_TIMEOUT_SECONDS,
     retry_empty: bool = False,
+    run_id: str | None = None,
 ) -> dict:
     spec = load_spec()
+    run_id = run_id or default_run_id()
     pending = iter_pending(db_path, out_root, source, limit, retry_empty=retry_empty)
     stats = {
         "episodes": len(pending),
@@ -227,7 +242,7 @@ def run_extract(
     )
     with cf.ThreadPoolExecutor(max_workers=parallel) as pool:
         futures = {
-            pool.submit(extract_one, backend, spec, episode, timeout_s): episode
+            pool.submit(extract_one, backend, spec, episode, timeout_s, run_id): episode
             for episode in pending
         }
         for future in cf.as_completed(futures):
