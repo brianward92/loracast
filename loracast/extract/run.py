@@ -154,7 +154,12 @@ def extract_one(
     """Extract one episode; write its JSONL. Returns (episode_id, pair_count)."""
     transcript = Path(episode["transcript_path"]).read_text()
     started_at = utc_now()
-    response = backend.complete(build_prompt(spec, episode, transcript), timeout_s)
+    prompt = build_prompt(spec, episode, transcript)
+    meta: dict = {}
+    if hasattr(backend, "complete_with_meta"):
+        response, meta = backend.complete_with_meta(prompt, timeout_s)
+    else:
+        response = backend.complete(prompt, timeout_s)
     pairs = parse_pairs(response)
 
     provenance = {
@@ -164,6 +169,8 @@ def extract_one(
         "model": getattr(backend, "model", None),
         "effort": getattr(backend, "effort", None),
         "prompt_sha256": hashlib.sha256(spec.encode("utf-8")).hexdigest(),
+        "context_window": meta.get("context_window"),
+        "usage": meta.get("usage"),
         "run_id": run_id,
         "started_at": started_at,
         "written_at": utc_now(),

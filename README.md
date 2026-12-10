@@ -193,12 +193,17 @@ configuration, a podcast-by-configuration grid, the date from which every
 episode is in the target configuration, and the backfill backlog by
 (podcast, year).
 
-`loracast catalog backfill --model M --effort E --replace-model R --limit 10`
-re-extracts production episodes made by model `R` with the target
-configuration. It finishes the podcast with the smallest backlog first,
-newest year first. A new extraction lands in `staging/` and replaces the
-production file only when it has pairs; the old file moves to `archive/R/`.
-An empty reply leaves production alone and parks the episode in `staging/`.
+`loracast catalog backfill --model M --effort E --limit 10` re-extracts the
+newest episodes that are not yet good, where good means extracted by model
+`M` at effort `E` with the current prompt. The report names the date from
+which every episode is good; each backfill moves it further back. With
+`--order podcast --replace-model R` it instead replaces model `R`'s files a
+podcast at a time, smallest backlog first, newest year first. A new extraction lands in `staging/` and replaces the
+production file only when it has pairs; the old file moves to `archive/<old model>/`.
+An empty reply leaves production alone and parks the episode in `staging/`;
+a parked episode still counts as good, since the target configuration did
+process it. The CLI backend records the context window and token usage
+that `claude -p --output-format json` reports for each call.
 `loracast catalog purge-archive --replace-model R --podcast P` deletes a
 podcast's archived files, and refuses while any of its production files still
 come from `R`.

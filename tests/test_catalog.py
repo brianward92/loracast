@@ -84,7 +84,7 @@ class CatalogTests(unittest.TestCase):
         backend = FakeBackend(json.dumps(_pair("New?", "New.")))
         stats = catalog.backfill(
             backend, self.podcasts, self.state_db, "old-model",
-            limit=1, parallel=1, timeout_s=10, run_id="r1",
+            limit=1, parallel=1, timeout_s=10, run_id="r1", order="podcast",
         )
         self.assertEqual(stats["replaced"], 1)
         self.assertEqual(stats["cells"], ["pod-a/2025"])
@@ -98,7 +98,7 @@ class CatalogTests(unittest.TestCase):
             catalog.purge_archive(self.podcasts, "old-model", "pod-a")
         catalog.backfill(
             backend, self.podcasts, self.state_db, "old-model",
-            limit=5, parallel=1, timeout_s=10,
+            limit=5, parallel=1, timeout_s=10, order="podcast",
         )
         result = catalog.purge_archive(self.podcasts, "old-model", "pod-a")
         self.assertEqual(result["deleted"], 2)
@@ -106,30 +106,71 @@ class CatalogTests(unittest.TestCase):
     def test_empty_reply_parks_episode_and_keeps_production(self) -> None:
         stats = catalog.backfill(
             FakeBackend("no pairs here"), self.podcasts, self.state_db, "old-model",
-            limit=1, parallel=1, timeout_s=10,
+            limit=1, parallel=1, timeout_s=10, order="podcast",
         )
         self.assertEqual(stats["empty"], 1)
         prod = self.podcasts / "training_examples/pod-a/a2.jsonl"
         self.assertEqual(json.loads(prod.read_text())["source"]["model"], "old-model")
         again = catalog.backfill(
             FakeBackend(json.dumps(_pair())), self.podcasts, self.state_db, "old-model",
-            limit=1, parallel=1, timeout_s=10,
+            limit=1, parallel=1, timeout_s=10, order="podcast",
         )
         self.assertEqual(again["cells"], ["pod-a/2024"])
 
     def test_report_names_clean_from_date(self) -> None:
         catalog.backfill(
             FakeBackend(json.dumps(_pair())), self.podcasts, self.state_db, "old-model",
-            limit=5, parallel=1, timeout_s=10,
+            limit=5, parallel=1, timeout_s=10, order="podcast",
         )
+        target = catalog.target_key("new-model", "cli", "high")
         conn = sqlite3.connect(catalog.catalog_path(self.podcasts))
-        conn.row_factory = sqlite3.Row
-        target_id = conn.execute("SELECT config_id FROM configs WHERE model = 'new-model'").fetchone()[0]
         # b1 (newest) is still on big-model, so nothing is clean yet.
-        self.assertIsNone(catalog.clean_from(conn, target_id))
+        self.assertIsNone(catalog.clean_from(conn, target))
         conn.close()
         text = catalog.report(self.podcasts, ("new-model", "", "cli", "high", "x"), "old-model", None)
         self.assertIn("Archived files ready to purge (podcast fully replaced): pod-a (2)", text)
+
+    def test_recent_order_moves_clean_date_back(self) -> None:
+        backend = FakeBackend(json.dumps(_pair()))
+        target = catalog.target_key("new-model", "cli", "high")
+        stats = catalog.backfill(
+            backend, self.podcasts, self.state_db, None,
+            limit=1, parallel=1, timeout_s=10,
+        )
+        self.assertEqual(stats["cells"], ["pod-b/2025"])
+        self.assertTrue((self.podcasts / "archive/big-model/pod-b/b1.jsonl").exists())
+        conn = sqlite3.connect(catalog.catalog_path(self.podcasts))
+        self.assertEqual(catalog.clean_from(conn, target), "2025-06-01")
+        conn.close()
+        catalog.backfill(backend, self.podcasts, self.state_db, None,
+                         limit=5, parallel=1, timeout_s=10)
+        conn = sqlite3.connect(catalog.catalog_path(self.podcasts))
+        self.assertEqual(catalog.clean_from(conn, target), "2024-05-01")
+        conn.close()
+
+    def test_parked_empty_counts_as_good(self) -> None:
+        catalog.backfill(FakeBackend("nothing"), self.podcasts, self.state_db, None,
+                         limit=1, parallel=1, timeout_s=10)
+        conn = sqlite3.connect(catalog.catalog_path(self.podcasts))
+        target = catalog.target_key("new-model", "cli", "high")
+        self.assertEqual(catalog.clean_from(conn, target), "2025-06-01")
+        conn.close()
+
+
+class ParseCliJsonTests(unittest.TestCase):
+    def test_reads_reply_window_and_usage(self) -> None:
+        from loracast.extract.backends import parse_cli_json
+
+        text, meta = parse_cli_json(json.dumps({
+            "result": "hello", "is_error": False,
+            "usage": {"input_tokens": 3, "output_tokens": 5},
+            "modelUsage": {"m": {"contextWindow": 1000000}},
+        }))
+        self.assertEqual(text, "hello")
+        self.assertEqual(meta["context_window"], 1000000)
+        self.assertEqual(meta["usage"]["output_tokens"], 5)
+        self.assertEqual(parse_cli_json("plain")[0], "plain")
+        self.assertEqual(catalog.window_label(1000000), "1m")
 
 
 if __name__ == "__main__":

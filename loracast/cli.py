@@ -95,6 +95,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--replace-model", default=None, help="Model whose production files to replace."
     )
     catalog.add_argument("--podcast", default=None, help="purge-archive: podcast slug.")
+    catalog.add_argument(
+        "--order",
+        choices=["recent", "podcast"],
+        default="recent",
+        help=(
+            "backfill: `recent` re-extracts every episode not yet in the target "
+            "configuration, newest first; `podcast` replaces --replace-model's "
+            "files a podcast at a time."
+        ),
+    )
     catalog.add_argument("--limit", type=int, default=10)
     catalog.add_argument("--parallel", type=int, default=4)
     catalog.add_argument("--timeout", type=int, default=600)
@@ -191,8 +201,10 @@ def main() -> None:
             )
             return
         elif args.action == "backfill":
-            if not (args.model and args.replace_model):
-                raise SystemExit("backfill needs --model and --replace-model")
+            if not args.model:
+                raise SystemExit("backfill needs --model")
+            if args.order == "podcast" and not args.replace_model:
+                raise SystemExit("backfill --order podcast needs --replace-model")
             from .extract.backends import get_backend
 
             result = catalog.backfill(
@@ -204,6 +216,7 @@ def main() -> None:
                 parallel=args.parallel,
                 timeout_s=args.timeout,
                 run_id=args.run_id,
+                order=args.order,
             )
             print(json.dumps(result, indent=2, sort_keys=True))
             if result["episodes"] and not result["replaced"]:

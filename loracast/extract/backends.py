@@ -7,6 +7,7 @@ interchangeable.
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 from typing import Protocol
@@ -38,7 +39,15 @@ class ClaudeCLIBackend:
         self.effort = effort
 
     def complete(self, prompt: str, timeout_s: int) -> str:
-        cmd = [self.claude_bin, "-p", prompt, "--model", self.model]
+        return self.complete_with_meta(prompt, timeout_s)[0]
+
+    def complete_with_meta(self, prompt: str, timeout_s: int) -> tuple[str, dict]:
+        """Return the reply and what the CLI reports about the call: the
+        resolved model's context window and the token usage."""
+        cmd = [
+            self.claude_bin, "-p", prompt, "--model", self.model,
+            "--output-format", "json",
+        ]
         if self.effort:
             cmd += ["--effort", self.effort]
         result = subprocess.run(
@@ -50,7 +59,39 @@ class ClaudeCLIBackend:
         if result.returncode != 0:
             tail = ((result.stderr or "") + (result.stdout or "")).strip().splitlines()[-3:]
             raise RuntimeError(f"claude exited {result.returncode}: {tail}")
-        return result.stdout
+        return parse_cli_json(result.stdout)
+
+
+def parse_cli_json(stdout: str) -> tuple[str, dict]:
+    """Split ``claude -p --output-format json`` output into (reply, meta).
+
+    Output that is not the JSON envelope is returned as the reply unchanged.
+    """
+    try:
+        envelope = json.loads(stdout)
+    except ValueError:
+        return stdout, {}
+    if not isinstance(envelope, dict) or "result" not in envelope:
+        return stdout, {}
+    if envelope.get("is_error"):
+        raise RuntimeError(f"claude reported an error: {str(envelope['result'])[:300]}")
+    meta: dict = {}
+    usage = envelope.get("usage") or {}
+    meta["usage"] = {
+        key: usage.get(key, 0)
+        for key in (
+            "input_tokens",
+            "cache_creation_input_tokens",
+            "cache_read_input_tokens",
+            "output_tokens",
+        )
+    }
+    models = envelope.get("modelUsage") or {}
+    windows = {m: v.get("contextWindow") for m, v in models.items() if isinstance(v, dict)}
+    if windows:
+        meta["context_window"] = max(w or 0 for w in windows.values()) or None
+        meta["resolved_models"] = sorted(windows)
+    return str(envelope["result"]), meta
 
 
 class AnthropicAPIBackend:
