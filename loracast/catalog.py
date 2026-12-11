@@ -567,8 +567,41 @@ def _table(headers: list[str], rows: list[list]) -> str:
     return "\n".join(lines)
 
 
+def completion_rows(
+    conn: sqlite3.Connection, target: tuple, compare_models: list[str], months: int
+) -> list[list]:
+    """Per (podcast, month): episodes, good, and each compare model's count."""
+    model, _ctx, _backend, effort, prompt = target
+    cols = [f"SUM({GOOD_SQL})"]
+    params: list = list(good_params(target))
+    for other in compare_models:
+        cols.append(
+            "SUM(EXISTS (SELECT 1 FROM extractions v JOIN configs vc USING (config_id) "
+            "WHERE v.episode_id = e.episode_id AND vc.model = ? AND vc.effort = ? "
+            "AND vc.prompt_sha256 = ?))"
+        )
+        params += [split_model(other)[0], effort, prompt]
+    since = conn.execute(
+        "SELECT substr(date(MAX(published_at), 'start of month', ?), 1, 7) FROM episodes",
+        (f"-{max(months, 1) - 1} months",),
+    ).fetchone()[0] or ""
+    rows = conn.execute(
+        "SELECT e.podcast_slug, substr(e.published_at, 1, 7) AS month, COUNT(*), "
+        + ", ".join(cols)
+        + " FROM episodes e WHERE e.transcript_ready = 1 AND substr(e.published_at, 1, 7) >= ? "
+        "GROUP BY 1, 2 ORDER BY 1, 2 DESC",
+        (*params, since),
+    ).fetchall()
+    return [list(r) for r in rows]
+
+
 def report(
-    podcasts: Path, target: tuple, replace_model: str | None, out_dir: Path | None
+    podcasts: Path,
+    target: tuple,
+    replace_model: str | None,
+    out_dir: Path | None,
+    compare_models: list[str] | None = None,
+    months: int = 12,
 ) -> str:
     conn = _connect(podcasts)
     synced = conn.execute("SELECT value FROM meta WHERE key = 'synced_at'").fetchone()
@@ -651,6 +684,15 @@ def report(
                 + (", ".join(f"{p} ({archived[p]})" for p in ready) if ready else "none") + ".", ""]
         parked = sorted(str(p.relative_to(podcasts)) for p in (podcasts / "staging").glob("*/*.empty.json"))
         out += [f"Backfill episodes parked after an empty reply: {len(parked)}.", ""]
+
+    compare_models = compare_models or []
+    comp = completion_rows(conn, target, compare_models, months)
+    headers = ["Podcast", "Month", "Episodes", f"{target[0]} {target[3]}"] + [
+        f"{m} {target[3]}" for m in compare_models
+    ]
+    out += [f"## Completion by podcast and month (last {months} months)", "",
+            "Counts episodes extracted with the current prompt at the target effort.", "",
+            _table(headers, comp), ""]
 
     recent = conn.execute(
         "SELECT r.run_id, r.started_at, r.ended_at, COUNT(*) AS files, SUM(x.pair_count) AS pairs "

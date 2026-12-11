@@ -171,6 +171,16 @@ class CatalogTests(unittest.TestCase):
         self.assertTrue((prod / "a1.jsonl").exists())
         self.assertTrue((self.podcasts / "archive/old-model/pod-a/a2.jsonl").exists())
 
+    def test_completion_rows_count_target_and_compare_models(self) -> None:
+        catalog.backfill(FakeBackend(json.dumps(_pair())), self.podcasts, self.state_db, None,
+                         limit=1, parallel=1, timeout_s=10)
+        target = catalog.target_key("new-model", "cli", "high")
+        conn = sqlite3.connect(catalog.catalog_path(self.podcasts))
+        rows = catalog.completion_rows(conn, target, ["other-model"], 24)
+        conn.close()
+        self.assertIn(["pod-b", "2025-06", 1, 1, 0], rows)
+        self.assertIn(["pod-a", "2024-05", 1, 0, 0], rows)
+
 
 class ParseCliJsonTests(unittest.TestCase):
     def test_reads_reply_window_and_usage(self) -> None:

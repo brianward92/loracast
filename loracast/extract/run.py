@@ -45,6 +45,7 @@ def iter_pending(
     source: str | None,
     limit: int | None,
     retry_empty: bool = False,
+    since: str | None = None,
 ) -> list[dict]:
     """Ready episodes with no output file and no empty marker, newest first.
 
@@ -67,6 +68,9 @@ def iter_pending(
     if source:
         sql += "AND podcast_slug = ? "
         params.append(source)
+    if since:
+        sql += "AND published_at >= ? "
+        params.append(since)
     sql += "ORDER BY published_at DESC, podcast_slug, episode_id"
     rows = list(conn.execute(sql, params))
 
@@ -169,6 +173,7 @@ def extract_one(
         "model": getattr(backend, "model", None),
         "effort": getattr(backend, "effort", None),
         "prompt_sha256": hashlib.sha256(spec.encode("utf-8")).hexdigest(),
+        "cli_version": getattr(backend, "cli_version", None),
         "context_window": meta.get("context_window"),
         "usage": meta.get("usage"),
         "run_id": run_id,
@@ -226,10 +231,13 @@ def run_extract(
     timeout_s: int = DEFAULT_TIMEOUT_SECONDS,
     retry_empty: bool = False,
     run_id: str | None = None,
+    since: str | None = None,
 ) -> dict:
     spec = load_spec()
     run_id = run_id or default_run_id()
-    pending = iter_pending(db_path, out_root, source, limit, retry_empty=retry_empty)
+    pending = iter_pending(
+        db_path, out_root, source, limit, retry_empty=retry_empty, since=since
+    )
     stats = {
         "episodes": len(pending),
         "pairs": 0,

@@ -73,6 +73,18 @@ def build_parser() -> argparse.ArgumentParser:
     extract.add_argument(
         "--run-id", default=None, help="Run identifier recorded on every output."
     )
+    extract.add_argument(
+        "--since", default=None, help="Only episodes published on or after this date."
+    )
+    extract.add_argument(
+        "--out-dir",
+        default=None,
+        help=(
+            "Write outputs here instead of production, e.g. "
+            "extraction_versions/<label> (relative to the podcasts directory) "
+            "to keep a second model's extractions beside production."
+        ),
+    )
 
     catalog = subparsers.add_parser(
         "catalog",
@@ -127,6 +139,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--out-dir",
         default=None,
         help="report: directory for dated reports (default $LORACAST_DATA/reports/catalog).",
+    )
+    catalog.add_argument(
+        "--compare-model",
+        action="append",
+        default=[],
+        help="report: also count episodes extracted by this model at the target effort.",
+    )
+    catalog.add_argument(
+        "--months", type=int, default=12, help="report: months in the completion table."
     )
 
     train = subparsers.add_parser(
@@ -211,6 +232,8 @@ def main() -> None:
                     args.replace_model,
                     Path(args.out_dir) if args.out_dir
                     else data_root() / "reports" / "catalog",
+                    compare_models=args.compare_model,
+                    months=args.months,
                 )
             )
             return
@@ -254,13 +277,14 @@ def main() -> None:
         stats = run_extract(
             backend=get_backend(args.backend, args.model, args.effort),
             db_path=podcasts / "state.sqlite3",
-            out_root=podcasts / "training_examples",
+            out_root=podcasts / (args.out_dir or "training_examples"),
             source=args.source,
             limit=args.limit,
             parallel=args.parallel,
             timeout_s=args.timeout,
             retry_empty=args.retry_empty,
             run_id=args.run_id,
+            since=args.since,
         )
         print(json.dumps(stats, indent=2, sort_keys=True))
         # No episode produced a pair, so the cause is systemic rather than a

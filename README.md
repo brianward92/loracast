@@ -172,6 +172,13 @@ episode whose reply contains no usable pairs gets no output file. It gets a
 skipped until you pass `--retry-empty`. A run in which no episode produces a
 pair exits non-zero, unless it dispatched a single episode.
 
+To keep a second model's extractions beside production, write them to a
+version directory: `loracast extract --model M --effort E --out-dir
+extraction_versions/<label> --since YYYY-MM-DD`. `--since` bounds which
+episodes are dispatched. `LORACAST_CLAUDE_BIN` selects the `claude` binary
+when the one on `PATH` does not know the model; the CLI version is recorded
+with every output.
+
 ## Catalog
 
 `loracast catalog sync` indexes every extraction on disk into
@@ -190,8 +197,9 @@ index from them in about a second, so it never drifts. It reads three trees:
 `loracast catalog report --model M --effort E [--replace-model R]` writes a
 QA report to `$LORACAST_DATA/reports/catalog/`: coverage, extractions by
 configuration, a podcast-by-configuration grid, the date from which every
-episode is in the target configuration, and the backfill backlog by
-(podcast, year).
+episode is in the target configuration, the backfill backlog by
+(podcast, year), and a completion table by podcast and month. Pass
+`--compare-model` to add a column for another model at the target effort.
 
 `loracast catalog backfill --model M --effort E --limit 10` re-extracts the
 newest episodes that are not yet good, where good means extracted by model

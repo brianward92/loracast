@@ -8,6 +8,7 @@ interchangeable.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from typing import Protocol
@@ -22,6 +23,16 @@ class ExtractorBackend(Protocol):
     def complete(self, prompt: str, timeout_s: int) -> str: ...
 
 
+def _cli_version(claude_bin: str) -> str | None:
+    try:
+        out = subprocess.run(
+            [claude_bin, "--version"], capture_output=True, text=True, timeout=30
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.split()[0] if out else None
+
+
 class ClaudeCLIBackend:
     """Drive the Claude Code CLI in print mode. Uses the local subscription;
     no API key needed."""
@@ -29,12 +40,13 @@ class ClaudeCLIBackend:
     name = "cli"
 
     def __init__(self, model: str | None = None, effort: str | None = None) -> None:
-        claude_bin = shutil.which("claude")
+        claude_bin = os.environ.get("LORACAST_CLAUDE_BIN") or shutil.which("claude")
         if not claude_bin:
             raise RuntimeError(
                 "claude CLI not found on PATH; install Claude Code or use --backend api"
             )
         self.claude_bin = claude_bin
+        self.cli_version = _cli_version(claude_bin)
         self.model = model or DEFAULT_CLI_MODEL
         self.effort = effort
 
@@ -55,6 +67,7 @@ class ClaudeCLIBackend:
             capture_output=True,
             text=True,
             timeout=timeout_s,
+            stdin=subprocess.DEVNULL,
         )
         if result.returncode != 0:
             tail = ((result.stderr or "") + (result.stdout or "")).strip().splitlines()[-3:]
