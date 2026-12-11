@@ -156,6 +156,21 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(catalog.clean_from(conn, target), "2025-06-01")
         conn.close()
 
+    def test_replace_on_empty_archives_and_respects_dates(self) -> None:
+        catalog.backfill(FakeBackend("nothing"), self.podcasts, self.state_db, "old-model",
+                         limit=5, parallel=1, timeout_s=10, order="podcast")
+        stats = catalog.backfill(
+            FakeBackend("nothing"), self.podcasts, self.state_db, "old-model",
+            limit=5, parallel=1, timeout_s=10, order="podcast",
+            since="2025-01-01", replace_on_empty=True,
+        )
+        self.assertEqual(stats["cells"], ["pod-a/2025"])
+        prod = self.podcasts / "training_examples/pod-a"
+        self.assertFalse((prod / "a2.jsonl").exists())
+        self.assertTrue((prod / "a2.empty.json").exists())
+        self.assertTrue((prod / "a1.jsonl").exists())
+        self.assertTrue((self.podcasts / "archive/old-model/pod-a/a2.jsonl").exists())
+
 
 class ParseCliJsonTests(unittest.TestCase):
     def test_reads_reply_window_and_usage(self) -> None:

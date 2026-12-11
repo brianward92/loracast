@@ -318,8 +318,24 @@ def backlog_cells(conn: sqlite3.Connection, replace_model: str) -> list[sqlite3.
     )
 
 
+def _date_filter(since: str | None, until: str | None) -> tuple[str, list[str]]:
+    sql, params = "", []
+    if since:
+        sql += " AND e.published_at >= ?"
+        params.append(since)
+    if until:
+        sql += " AND e.published_at < ?"
+        params.append(until)
+    return sql, params
+
+
 def pick_backfill(
-    conn: sqlite3.Connection, replace_model: str, limit: int, skip: set[str]
+    conn: sqlite3.Connection,
+    replace_model: str,
+    limit: int,
+    skip: set[str],
+    since: str | None = None,
+    until: str | None = None,
 ) -> list[sqlite3.Row]:
     """Next ``limit`` episodes: smallest podcast backlog first, newest year first."""
     rows = list(
@@ -328,26 +344,34 @@ def pick_backfill(
             "  SELECT x.podcast_slug, e.episode_id, e.year, e.published_at "
             "  FROM extractions x JOIN configs c USING (config_id) "
             "  JOIN episodes e USING (episode_id) "
-            "  WHERE x.role = 'prod' AND c.model = ? AND e.transcript_ready = 1) "
+            "  WHERE x.role = 'prod' AND c.model = ? AND e.transcript_ready = 1"
+            + _date_filter(since, until)[0]
+            + ") "
             "SELECT b.*, (SELECT COUNT(*) FROM backlog o "
             "             WHERE o.podcast_slug = b.podcast_slug) AS podcast_remaining "
             "FROM backlog b "
             "ORDER BY podcast_remaining, b.podcast_slug, b.year DESC, b.published_at DESC",
-            (split_model(replace_model)[0],),
+            (split_model(replace_model)[0], *_date_filter(since, until)[1]),
         )
     )
     return [row for row in rows if row["episode_id"] not in skip][:limit]
 
 
 def pick_recent(
-    conn: sqlite3.Connection, target: tuple, limit: int, skip: set[str]
+    conn: sqlite3.Connection,
+    target: tuple,
+    limit: int,
+    skip: set[str],
+    since: str | None = None,
+    until: str | None = None,
 ) -> list[sqlite3.Row]:
     """Next ``limit`` episodes that are not good, newest first."""
+    date_sql, date_params = _date_filter(since, until)
     rows = conn.execute(
         "SELECT e.episode_id, e.podcast_slug, e.year FROM episodes e "
-        f"WHERE e.transcript_ready = 1 AND NOT {GOOD_SQL} "
+        f"WHERE e.transcript_ready = 1 AND NOT {GOOD_SQL}{date_sql} "
         "ORDER BY e.published_at DESC, e.episode_id",
-        good_params(target),
+        (*good_params(target), *date_params),
     )
     out = []
     for row in rows:
@@ -369,25 +393,33 @@ def backfill(
     timeout_s: int,
     run_id: str | None = None,
     order: str = "recent",
+    since: str | None = None,
+    until: str | None = None,
+    replace_on_empty: bool = False,
 ) -> dict:
     """Re-extract ``limit`` production episodes made by ``replace_model``.
 
     The new extraction is written to ``staging/`` first. Only when it has
     pairs does the old production file move to ``archive/<model>/`` and the
     new one take its place; an empty reply leaves production untouched and
-    parks the episode (its staging marker) so later runs move on.
+    parks the episode (its staging marker) so later runs move on. With
+    ``replace_on_empty`` an empty reply replaces production instead: the old
+    file is archived and the new empty marker takes its place, and parked
+    episodes are picked again.
     """
     sync(podcasts, state_db)
     conn = _connect(podcasts)
     staging = podcasts / "staging"
     parked = {p.name.split(".")[0] for p in staging.glob("*/*.empty.json")}
+    if replace_on_empty:
+        parked = set()
     if order == "recent":
         target = target_key(backend.model, backend.name, getattr(backend, "effort", None))
-        picked = pick_recent(conn, target, limit, parked)
+        picked = pick_recent(conn, target, limit, parked, since, until)
     else:
         if not replace_model:
             raise ValueError("podcast order needs replace_model")
-        picked = pick_backfill(conn, replace_model, limit, parked)
+        picked = pick_backfill(conn, replace_model, limit, parked, since, until)
     old_models = {
         row["episode_id"]: row["model"] or "unknown"
         for row in conn.execute(
@@ -444,9 +476,12 @@ def backfill(
             archived = podcasts / "archive" / label / job["podcast_slug"] / prod.name
             if count == 0:
                 stats["empty"] += 1
-                if prod.exists():
+                if prod.exists() and not replace_on_empty:
                     print(f"  [EMPTY] {label_ep}: parked in staging", file=sys.stderr)
                     continue
+                if prod.exists():
+                    archived.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(prod, archived)
                 # Production held no pairs either: the new marker replaces the old.
                 marker = prod.with_name(f"{job['episode_id']}.empty.json")
                 archived.parent.mkdir(parents=True, exist_ok=True)

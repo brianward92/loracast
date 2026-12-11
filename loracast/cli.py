@@ -105,6 +105,20 @@ def build_parser() -> argparse.ArgumentParser:
             "files a podcast at a time."
         ),
     )
+    catalog.add_argument(
+        "--since", default=None, help="backfill: only episodes published on or after this date."
+    )
+    catalog.add_argument(
+        "--until", default=None, help="backfill: only episodes published before this date."
+    )
+    catalog.add_argument(
+        "--replace-on-empty",
+        action="store_true",
+        help=(
+            "backfill: an empty reply replaces production too, archiving the old "
+            "file; parked episodes are retried."
+        ),
+    )
     catalog.add_argument("--limit", type=int, default=10)
     catalog.add_argument("--parallel", type=int, default=4)
     catalog.add_argument("--timeout", type=int, default=600)
@@ -217,9 +231,12 @@ def main() -> None:
                 timeout_s=args.timeout,
                 run_id=args.run_id,
                 order=args.order,
+                since=args.since,
+                until=args.until,
+                replace_on_empty=args.replace_on_empty,
             )
             print(json.dumps(result, indent=2, sort_keys=True))
-            if result["episodes"] and not result["replaced"]:
+            if result["episodes"] and not (result["replaced"] or result["empty"]):
                 raise SystemExit("backfill replaced nothing; see the errors above")
             return
         else:
