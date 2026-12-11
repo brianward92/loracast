@@ -175,9 +175,7 @@ pair exits non-zero, unless it dispatched a single episode.
 To keep a second model's extractions beside production, write them to a
 version directory: `loracast extract --model M --effort E --out-dir
 extraction_versions/<label> --since YYYY-MM-DD`. `--since` bounds which
-episodes are dispatched. `LORACAST_CLAUDE_BIN` selects the `claude` binary
-when the one on `PATH` does not know the model; the CLI version is recorded
-with every output.
+episodes are dispatched.
 
 ## Catalog
 

@@ -173,7 +173,6 @@ def extract_one(
         "model": getattr(backend, "model", None),
         "effort": getattr(backend, "effort", None),
         "prompt_sha256": hashlib.sha256(spec.encode("utf-8")).hexdigest(),
-        "cli_version": getattr(backend, "cli_version", None),
         "context_window": meta.get("context_window"),
         "usage": meta.get("usage"),
         "run_id": run_id,
