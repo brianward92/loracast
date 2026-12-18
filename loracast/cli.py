@@ -94,10 +94,9 @@ def build_parser() -> argparse.ArgumentParser:
         "action",
         choices=["sync", "report", "backfill", "purge-archive"],
         help=(
-            "sync: rebuild catalog.sqlite3 from the files. report: write a QA "
-            "report. backfill: re-extract production episodes made by "
-            "--replace-model with the configuration given. purge-archive: delete "
-            "a fully replaced podcast's archived files."
+            "Use sync to rebuild the catalog, report to write a QA report, "
+            "backfill to re-extract episodes, or purge-archive to remove "
+            "archived results for one model and podcast."
         ),
     )
     catalog.add_argument("--backend", choices=["cli", "api"], default="cli")
@@ -108,13 +107,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     catalog.add_argument("--podcast", default=None, help="purge-archive: podcast slug.")
     catalog.add_argument(
+        "--empty-sha256", action="append",
+        help="purge-archive: delete only empty markers with these exact SHA-256 digests.",
+    )
+    catalog.add_argument(
         "--order",
-        choices=["recent", "podcast"],
+        choices=["recent", "podcast", "empty"],
         default="recent",
         help=(
-            "backfill: `recent` re-extracts every episode not yet in the target "
-            "configuration, newest first; `podcast` replaces --replace-model's "
-            "files a podcast at a time."
+            "Use recent to backfill missing results newest first, podcast to "
+            "replace --replace-model's files one podcast at a time, or empty "
+            "to retry production empty markers matching the target model, "
+            "effort and current prompt."
         ),
     )
     catalog.add_argument(
@@ -134,7 +138,11 @@ def build_parser() -> argparse.ArgumentParser:
     catalog.add_argument("--limit", type=int, default=10)
     catalog.add_argument("--parallel", type=int, default=4)
     catalog.add_argument("--timeout", type=int, default=600)
-    catalog.add_argument("--run-id", default=None)
+    catalog.add_argument(
+        "--run-id", default=None,
+        help="backfill: assign a run ID. purge-archive: only purge archived JSONL files "
+        "whose current production replacement came from this run.",
+    )
     catalog.add_argument(
         "--out-dir",
         default=None,
@@ -145,6 +153,10 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         help="report: also count episodes extracted by this model at the target effort.",
+    )
+    catalog.add_argument(
+        "--history-model", action="append", default=[],
+        help="report: count distinct episodes for this model across all prompts and efforts.",
     )
     catalog.add_argument(
         "--months", type=int, default=12, help="report: months in the completion table."
@@ -234,6 +246,7 @@ def main() -> None:
                     else data_root() / "reports" / "catalog",
                     compare_models=args.compare_model,
                     months=args.months,
+                    history_models=args.history_model,
                 )
             )
             return
@@ -265,7 +278,10 @@ def main() -> None:
         else:
             if not (args.replace_model and args.podcast):
                 raise SystemExit("purge-archive needs --replace-model and --podcast")
-            result = catalog.purge_archive(podcasts, args.replace_model, args.podcast)
+            result = catalog.purge_archive(
+                podcasts, args.replace_model, args.podcast,
+                run_id=args.run_id, empty_sha256=args.empty_sha256,
+            )
         print(json.dumps(result, indent=2, sort_keys=True))
         return
 

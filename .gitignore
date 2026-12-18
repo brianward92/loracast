@@ -8,3 +8,22 @@ venv/
 .pytest_cache/
 .DS_Store
 LORACAST.md
+
+# Local credentials and private registry
+.env
+.env.*
+!.env.example
+/registry.toml
+
+# Local data and training outputs if the data root is set to the checkout
+/.loracast/
+/podcasts/
+/combined/
+/combined_filtered/
+/adapters/
+/reports/
+*.sqlite3
+*.sqlite3-*
+*.jsonl
+*.safetensors
+*.gguf

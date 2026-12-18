@@ -183,36 +183,55 @@ episodes are dispatched.
 `$LORACAST_DATA/podcasts/catalog.sqlite3`: one row per episode (with its
 publish-order number and year), per configuration (model, context size,
 backend, effort, prompt hash), per run (start and end times), per extraction,
-and per Q&A pair. The JSONL files stay the source of truth; sync rebuilds the
-index from them in about a second, so it never drifts. It reads three trees:
+and per Q&A pair. Sync rebuilds the index from JSONL files and empty markers.
+It indexes three persistent trees and a staging area.
 
 | Directory | Role |
 |---|---|
 | `training_examples/` | Production: one extraction per episode, used by `train` |
 | `extraction_versions/` | Side-by-side extractions kept for comparison |
 | `archive/<model>/` | Production files a backfill replaced |
+| `staging/` | Pending backfill results, including parked empty replies |
 
 `loracast catalog report --model M --effort E [--replace-model R]` writes a
 QA report to `$LORACAST_DATA/reports/catalog/`: coverage, extractions by
 configuration, a podcast-by-configuration grid, the date from which every
 episode is in the target configuration, the backfill backlog by
 (podcast, year), and a completion table by podcast and month. Pass
-`--compare-model` to add a column for another model at the target effort.
+`--compare-model` to add a column for another model at the target effort
+and prompt. Use `--history-model` for a model whose prompt or effort changed
+over time or was never recorded. Both comparison options count each episode
+once across production, versions and archives. Staged results are excluded.
 
 `loracast catalog backfill --model M --effort E --limit 10` re-extracts the
 newest episodes that are not yet good, where good means extracted by model
 `M` at effort `E` with the current prompt. The report names the date from
 which every episode is good; each backfill moves it further back. With
 `--order podcast --replace-model R` it instead replaces model `R`'s files a
-podcast at a time, smallest backlog first, newest year first. A new extraction lands in `staging/` and replaces the
-production file only when it has pairs; the old file moves to `archive/<old model>/`.
-An empty reply leaves production alone and parks the episode in `staging/`;
-a parked episode still counts as good, since the target configuration did
-process it. The CLI backend records the context window and token usage
+podcast at a time, smallest backlog first, newest year first. Replaced files
+move to `archive/<old model>/`. By default, an empty reply parks the episode
+in `staging/` if production has pairs. Pass `--replace-on-empty` to retry
+parked episodes and replace old pairs even when the new result is empty.
+Only production results, including empty markers, count toward target coverage.
+Repeated replacements under the same model retain all earlier results with
+numbered filenames in the archive.
+
+Use `loracast catalog backfill --order empty --model M --effort E --run-id ID`
+to retry only production empty markers matching that model, effort and the
+current prompt. Reuse the same run ID across batches to skip episodes that
+already returned empty during this pass. Earlier markers remain in the archive.
+
+The CLI backend records the context window and token usage
 that `claude -p --output-format json` reports for each call.
 `loracast catalog purge-archive --replace-model R --podcast P` deletes a
 podcast's archived files, and refuses while any of its production files still
-come from `R`.
+come from `R`. To purge only archived JSONL files for episodes whose
+current production result came from a specific replacement run, add
+`--run-id ID`. This checks each replacement individually, so other episodes
+in the podcast can still use `R`.
+For a fully replaced podcast, use `--empty-sha256 DIGEST` once per
+empty marker to remove only those exact files. Every digest must match
+one marker before the command removes any of them.
 
 ## Training
 

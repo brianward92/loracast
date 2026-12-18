@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
+from unittest.mock import patch
 
 from loracast import catalog
 from loracast.ingest.db import connect
@@ -103,6 +107,45 @@ class CatalogTests(unittest.TestCase):
         result = catalog.purge_archive(self.podcasts, "old-model", "pod-a")
         self.assertEqual(result["deleted"], 2)
 
+    def test_run_scoped_purge_checks_live_replacement(self) -> None:
+        for run in ("first", "second"):
+            catalog.backfill(FakeBackend(json.dumps(_pair())), self.podcasts, self.state_db,
+                             "old-model", limit=1, parallel=1, timeout_s=10,
+                             order="podcast", run_id=run)
+        archive = self.podcasts / "archive/old-model/pod-a"
+        prod = self.podcasts / "training_examples/pod-a/a2.jsonl"
+        original = prod.read_text()
+        prod.write_text(original.replace("first", "changed"))
+        with self.assertRaises(SystemExit):
+            catalog.purge_archive(self.podcasts, "old-model", "pod-a", "first")
+        self.assertTrue((archive / "a2.jsonl").exists())
+        prod.write_text(original)
+        result = catalog.purge_archive(self.podcasts, "old-model", "pod-a", "first")
+        self.assertEqual(result["deleted"], 1)
+        self.assertFalse((archive / "a2.jsonl").exists())
+        self.assertTrue((archive / "a1.jsonl").exists())
+        self.assertEqual(prod.read_text(), original)
+
+    def test_selective_marker_purge_verifies_all_digests_before_deleting(self) -> None:
+        folder = self.podcasts / "archive/unknown/pod-a"
+        folder.mkdir(parents=True)
+        first = folder / "a1.empty.json"
+        first.write_text('{"episode_id":"a1"}')
+        second = folder / "a2.empty.json"
+        second.write_text('{"episode_id":"a2"}')
+        self._write("archive/unknown/pod-a/a2.jsonl", "prior")
+        catalog.sync(self.podcasts, self.state_db)
+        digest = hashlib.sha256(first.read_bytes()).hexdigest()
+        args = (self.podcasts, "unknown", "pod-a")
+        for invalid in ([], [digest, "missing"], [digest, digest]):
+            with self.assertRaises(SystemExit):
+                catalog.purge_archive(*args, empty_sha256=invalid)
+            self.assertTrue(first.exists())
+        self.assertEqual(catalog.purge_archive(*args, empty_sha256=[digest])["deleted"], 1)
+        self.assertFalse(first.exists())
+        self.assertTrue(second.exists())
+        self.assertTrue((folder / "a2.jsonl").exists())
+
     def test_empty_reply_parks_episode_and_keeps_production(self) -> None:
         stats = catalog.backfill(
             FakeBackend("no pairs here"), self.podcasts, self.state_db, "old-model",
@@ -128,7 +171,7 @@ class CatalogTests(unittest.TestCase):
         self.assertIsNone(catalog.clean_from(conn, target))
         conn.close()
         text = catalog.report(self.podcasts, ("new-model", "", "cli", "high", "x"), "old-model", None)
-        self.assertIn("Archived files ready to purge (podcast fully replaced): pod-a (2)", text)
+        self.assertIn("Archived results retained for fully replaced podcasts: pod-a (2)", text)
 
     def test_recent_order_moves_clean_date_back(self) -> None:
         backend = FakeBackend(json.dumps(_pair()))
@@ -148,11 +191,38 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(catalog.clean_from(conn, target), "2024-05-01")
         conn.close()
 
-    def test_parked_empty_counts_as_good(self) -> None:
+    def test_clean_from_requires_the_whole_day(self) -> None:
+        catalog.backfill(FakeBackend(json.dumps(_pair())), self.podcasts, self.state_db, None,
+                         limit=1, parallel=1, timeout_s=10)
+        target = catalog.target_key("new-model", "cli", "high")
+        with sqlite3.connect(catalog.catalog_path(self.podcasts)) as conn:
+            conn.execute("UPDATE episodes SET published_at='2025-06-01T12:00:00+00:00' "
+                         "WHERE episode_id='b1'")
+            conn.execute("UPDATE episodes SET published_at='2025-06-01T09:00:00+00:00' "
+                         "WHERE episode_id='a2'")
+            self.assertIsNone(catalog.clean_from(conn, target))
+
+    def test_recent_replace_on_empty_retries_parked_episode(self) -> None:
         catalog.backfill(FakeBackend("nothing"), self.podcasts, self.state_db, None,
                          limit=1, parallel=1, timeout_s=10)
         conn = sqlite3.connect(catalog.catalog_path(self.podcasts))
         target = catalog.target_key("new-model", "cli", "high")
+        self.assertIsNone(catalog.clean_from(conn, target))
+        conn.close()
+
+        stats = catalog.backfill(
+            FakeBackend("still empty"), self.podcasts, self.state_db, None,
+            limit=1, parallel=1, timeout_s=10, replace_on_empty=True, run_id="retry",
+        )
+        self.assertEqual(stats["cells"], ["pod-b/2025"])
+        self.assertEqual(stats["empty"], 1)
+        self.assertEqual(self._query(
+            "SELECT role, status FROM extractions WHERE episode_id='b1' "
+            "AND role != 'version' ORDER BY role"
+        ), [("archive", "ok"), ("prod", "empty")])
+        marker = self.podcasts / "training_examples/pod-b/b1.empty.json"
+        self.assertEqual(json.loads(marker.read_text())["run_id"], "retry")
+        conn = sqlite3.connect(catalog.catalog_path(self.podcasts))
         self.assertEqual(catalog.clean_from(conn, target), "2025-06-01")
         conn.close()
 
@@ -171,6 +241,36 @@ class CatalogTests(unittest.TestCase):
         self.assertTrue((prod / "a1.jsonl").exists())
         self.assertTrue((self.podcasts / "archive/old-model/pod-a/a2.jsonl").exists())
 
+    def test_empty_order_retries_only_matching_markers_once_per_run(self) -> None:
+        backend = FakeBackend("nothing")
+        args = (backend, self.podcasts, self.state_db, None)
+        catalog.backfill(*args, limit=2, parallel=1, timeout_s=10, replace_on_empty=True,
+                         run_id="original")
+        opts = dict(limit=10, parallel=1, timeout_s=10, order="empty", run_id="retry")
+        backend.effort = "low"
+        self.assertEqual(catalog.backfill(*args, **opts)["episodes"], 0)
+        backend.effort = "high"
+        stats = catalog.backfill(*args, since="2025-06-01", **opts)
+        self.assertEqual(stats["empty"], 1)
+        backend.response = json.dumps(_pair())
+        stats = catalog.backfill(*args, **opts)
+        self.assertEqual(stats["replaced"], 1)
+        self.assertEqual(stats["cells"], ["pod-a/2025"])
+        self.assertEqual(catalog.backfill(*args, **opts)["episodes"], 0)
+        self.assertEqual(self._query(
+            "SELECT episode_id, status FROM extractions WHERE role='prod' ORDER BY episode_id"
+        ), [("a1", "ok"), ("a2", "ok"), ("b1", "empty")])
+        self.assertEqual(self._query(
+            "SELECT COUNT(*) FROM extractions WHERE role='archive' AND run_id='original'"
+        ), [(2,)])
+
+        stats = catalog.backfill(*args, **{**opts, "run_id": "next-pass"})
+        self.assertEqual(stats["replaced"], 1)
+        self.assertEqual(self._query(
+            "SELECT run_id FROM extractions WHERE role='archive' AND status='empty' "
+            "AND episode_id='b1' ORDER BY run_id"
+        ), [("original",), ("retry",)])
+
     def test_completion_rows_count_target_and_compare_models(self) -> None:
         catalog.backfill(FakeBackend(json.dumps(_pair())), self.podcasts, self.state_db, None,
                          limit=1, parallel=1, timeout_s=10)
@@ -180,6 +280,69 @@ class CatalogTests(unittest.TestCase):
         conn.close()
         self.assertIn(["pod-b", "2025-06", 1, 1, 0], rows)
         self.assertIn(["pod-a", "2024-05", 1, 0, 0], rows)
+
+    def test_history_counts_each_episode_once_across_roles_and_efforts(self) -> None:
+        self._write("extraction_versions/prior/pod-a/a1.jsonl", "old-model", "low")
+        self._write("staging/pod-b/b1.jsonl", "old-model")
+        catalog.backfill(FakeBackend(json.dumps(_pair())), self.podcasts, self.state_db,
+                         "old-model", limit=1, parallel=1, timeout_s=10, order="podcast")
+        target = catalog.target_key("new-model", "cli", "high")
+        with sqlite3.connect(catalog.catalog_path(self.podcasts)) as conn:
+            rows = catalog.completion_rows(conn, target, ["old-model"], 24, ["old-model"])
+        self.assertIn(["pod-a", "2024-05", 1, 0, 0, 1], rows)
+        self.assertIn(["pod-a", "2025-05", 1, 1, 0, 1], rows)
+        self.assertIn(["pod-b", "2025-06", 1, 0, 0, 0], rows)
+        text = catalog.report(self.podcasts, target, None, None, history_models=["old-model"])
+        self.assertIn("old-model (historical)", text)
+
+    def test_backfill_preserves_prior_archived_pairs_for_the_same_model(self) -> None:
+        path = self.podcasts / "archive/old-model/pod-a/a2.jsonl"
+        self._write("archive/old-model/pod-a/a2.jsonl", "old-model", "low")
+        earlier = path.read_bytes()
+        original = (self.podcasts / "training_examples/pod-a/a2.jsonl").read_bytes()
+        catalog.backfill(FakeBackend(json.dumps(_pair())), self.podcasts, self.state_db,
+                         "old-model", limit=1, parallel=1, timeout_s=10,
+                         order="podcast", run_id="replace")
+        self.assertEqual(path.read_bytes(), earlier)
+        self.assertEqual(path.with_name("a2.2.jsonl").read_bytes(), original)
+        self.assertEqual(self._query(
+            "SELECT COUNT(*) FROM extractions WHERE role='archive' AND episode_id='a2'"
+        ), [(2,)])
+        with self.assertRaises(SystemExit):
+            catalog.purge_archive(self.podcasts, "old-model", "pod-a", "replace")
+
+    @unittest.skipIf(catalog.fcntl is None, "requires advisory locks")
+    def test_refresh_during_backfill_sees_whole_replacement(self) -> None:
+        moved, release, refresh_started = Event(), Event(), Event()
+        archive = catalog._archive_result
+
+        def pause_after_move(path, directory):
+            archive(path, directory)
+            if path.suffix == ".jsonl":
+                moved.set()
+                self.assertTrue(release.wait(10))
+
+        def refresh():
+            refresh_started.set()
+            return catalog.sync(self.podcasts, self.state_db)
+
+        with patch.object(catalog, "_archive_result", pause_after_move), ThreadPoolExecutor(2) as pool:
+            job = pool.submit(catalog.backfill, FakeBackend(json.dumps(_pair())),
+                              self.podcasts, self.state_db, None, 1, 1, 10)
+            try:
+                self.assertTrue(moved.wait(10))
+                snapshot = pool.submit(refresh)
+                self.assertTrue(refresh_started.wait(10))
+                with self.assertRaises(TimeoutError):
+                    snapshot.result(timeout=0.1)
+            finally:
+                release.set()
+            self.assertEqual(snapshot.result(timeout=10)["unreadable"], [])
+            self.assertEqual(job.result(timeout=10)["replaced"], 1)
+        self.assertEqual(self._query(
+            "SELECT role, model FROM extractions JOIN configs USING (config_id) "
+            "WHERE episode_id='b1' AND role != 'version' ORDER BY role"
+        ), [("archive", "big-model"), ("prod", "new-model")])
 
 
 class ParseCliJsonTests(unittest.TestCase):

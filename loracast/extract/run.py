@@ -123,12 +123,21 @@ def parse_pairs(text: str) -> list[dict]:
             continue
         try:
             obj = json.loads(line)
-        except json.JSONDecodeError:
-            continue
+        except json.JSONDecodeError as exc:
+            # Some replies omit only the closing bracket of the messages array.
+            if not line.endswith("}}") or exc.pos != len(line) - 1:
+                continue
+            try:
+                obj = json.loads(line[:-1] + "]}")
+            except json.JSONDecodeError:
+                continue
+            if set(obj) != {"messages"}:
+                continue
         messages = obj.get("messages")
         if (
             isinstance(messages, list)
             and len(messages) == 2
+            and all(isinstance(message, dict) for message in messages)
             and messages[0].get("role") == "user"
             and messages[1].get("role") == "assistant"
             and isinstance(messages[0].get("content"), str)
@@ -191,7 +200,8 @@ def extract_one(
         # for an empty reply. Record the reply instead: a legitimately empty
         # episode and a backend that printed an error and exited 0 look the
         # same in the stats, and the marker is what tells them apart.
-        marker.write_text(
+        tmp_marker = marker.with_name(marker.name + ".tmp")
+        tmp_marker.write_text(
             json.dumps(
                 {
                     **provenance,
@@ -204,6 +214,7 @@ def extract_one(
             + "\n",
             encoding="utf-8",
         )
+        os.replace(tmp_marker, marker)
         return episode["episode_id"], 0
 
     # Write beside the target and rename, so a worker killed mid-write cannot

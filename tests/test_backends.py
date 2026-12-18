@@ -74,6 +74,15 @@ class ParsePairsTests(unittest.TestCase):
         ]
         self.assertEqual(run.parse_pairs("\n".join(bad)), [])
 
+    def test_repairs_only_missing_final_messages_bracket(self) -> None:
+        line = _pair_line("Why?")
+        broken = line[:-2] + "}"
+        self.assertEqual(run.parse_pairs(broken), [json.loads(line)])
+        self.assertEqual(run.parse_pairs(line[:-3]), [])
+        self.assertEqual(run.parse_pairs(broken.replace("assistant", "user")), [])
+        self.assertEqual(run.parse_pairs('{"messages": [null, null}}'), [])
+        self.assertEqual(run.parse_pairs('{"messages": [1, 2, 3}}'), [])
+
     def test_caps_pairs_per_episode(self) -> None:
         text = "\n".join(_pair_line(f"Why {i}?") for i in range(20))
         self.assertEqual(len(run.parse_pairs(text)), run.MAX_PAIRS_PER_EPISODE)

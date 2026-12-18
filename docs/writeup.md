@@ -66,10 +66,12 @@ parsing, validation, source metadata, and file writes all live in the
 runner. Model output is treated as untrusted: only lines that parse as a
 valid two-turn messages object survive, capped at 10 pairs per episode.
 
-**Idempotency by construction.** One output file per episode; if it exists,
-the episode is skipped. LLM non-determinism across runs never compounds —
-each episode is extracted exactly once, and an empty file is a valid,
-terminal result ("this episode had nothing worth keeping").
+**Retries and comparisons.** Each output directory holds one result per
+episode. Regular extraction skips existing JSONL files and empty markers.
+Use `--retry-empty` to retry empty markers or a separate output directory
+to collect another model's results. Catalog backfills archive the previous
+production result before installing its replacement. Only production
+results count toward target coverage.
 
 **The spec is the product.** `loracast/extract/prompt.md` defines the
 quality bar: reasoning pairs (claim → mechanism → evidence → implication),

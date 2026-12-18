@@ -16,10 +16,8 @@ under the podcasts directory:
 A configuration is (model, context, backend, effort, prompt hash). Rows written
 before a field was recorded carry an empty string for it.
 
-The backfill replaces production extractions made by one model with fresh ones
-from the current configuration, a (podcast, year) cell at a time: it finishes
-the podcast with the fewest remaining episodes first, newest year first, so
-whole podcasts clear early and their archived files can be purged together.
+Backfills preserve earlier results in the archive. Historical coverage counts
+each episode once per model across production, comparison and archived files.
 """
 
 from __future__ import annotations
@@ -31,9 +29,17 @@ import os
 import shutil
 import sqlite3
 import sys
+import tempfile
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Iterator
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 from .extract.backends import ExtractorBackend
 from .extract.run import default_run_id, extract_one, load_spec, utc_now
@@ -177,12 +183,24 @@ def _iter_files(podcasts: Path):
                 yield role, path
 
 
+@contextmanager
+def _catalog_lock(podcasts: Path) -> Iterator[None]:
+    """Keep sync from indexing the same file on both sides of a backfill move."""
+    with (podcasts / ".catalog.lock").open("a") as handle:
+        if fcntl is not None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield
+
+
 def sync(podcasts: Path, state_db: Path) -> dict:
     """Rebuild the catalog from the files and the ingest database."""
+    with _catalog_lock(podcasts):
+        with tempfile.TemporaryDirectory(dir=podcasts, prefix=".catalog-") as work:
+            return _rebuild(podcasts, state_db, Path(work) / "catalog.sqlite3")
+
+
+def _rebuild(podcasts: Path, state_db: Path, tmp: Path) -> dict:
     target = catalog_path(podcasts)
-    tmp = target.with_name(target.name + ".tmp")
-    if tmp.exists():
-        tmp.unlink()
     previous_meta: dict[str, str] = {}
     if target.exists():
         with sqlite3.connect(target) as old:
@@ -383,6 +401,19 @@ def pick_recent(
     return out
 
 
+def _archive_result(path: Path, directory: Path) -> None:
+    """Keep every attempt, even when a model has been used more than once."""
+    if not path.exists():
+        return
+    episode_id, suffix = path.name.split(".", 1)
+    target = directory / path.name
+    attempt = 1
+    while target.exists():
+        attempt += 1
+        target = directory / f"{episode_id}.{attempt}.{suffix}"
+    os.replace(path, target)
+
+
 def backfill(
     backend: ExtractorBackend,
     podcasts: Path,
@@ -397,7 +428,10 @@ def backfill(
     until: str | None = None,
     replace_on_empty: bool = False,
 ) -> dict:
-    """Re-extract ``limit`` production episodes made by ``replace_model``.
+    """Re-extract up to ``limit`` episodes in recent, podcast or empty order.
+
+    Empty order retries only production markers matching the target configuration.
+    Reuse a run ID across batches to skip episodes already processed in that pass.
 
     The new extraction is written to ``staging/`` first. Only when it has
     pairs does the old production file move to ``archive/<model>/`` and the
@@ -413,7 +447,21 @@ def backfill(
     parked = {p.name.split(".")[0] for p in staging.glob("*/*.empty.json")}
     if replace_on_empty:
         parked = set()
-    if order == "recent":
+    if order == "empty":
+        target = target_key(backend.model, backend.name, getattr(backend, "effort", None))
+        date_sql, date_params = _date_filter(since, until)
+        picked = conn.execute(
+            "SELECT e.episode_id, e.podcast_slug, e.year FROM episodes e "
+            "JOIN extractions x USING (episode_id) JOIN configs c USING (config_id) "
+            "WHERE e.transcript_ready = 1 AND x.role = 'prod' AND x.status = 'empty' "
+            "AND c.model = ? AND c.effort = ? AND c.prompt_sha256 = ? "
+            "AND x.run_id != ? AND NOT EXISTS (SELECT 1 FROM extractions other "
+            "WHERE other.episode_id = e.episode_id AND other.role = 'prod' "
+            "AND other.extraction_id != x.extraction_id) "
+            + date_sql + " ORDER BY e.published_at DESC, e.episode_id LIMIT ?",
+            (*good_params(target), run_id or "", *date_params, limit),
+        ).fetchall()
+    elif order == "recent":
         target = target_key(backend.model, backend.name, getattr(backend, "effort", None))
         picked = pick_recent(conn, target, limit, parked, since, until)
     else:
@@ -473,32 +521,26 @@ def backfill(
                 continue
             prod = podcasts / "training_examples" / job["podcast_slug"] / f"{job['episode_id']}.jsonl"
             label = old_models.get(job["episode_id"], "unknown")
-            archived = podcasts / "archive" / label / job["podcast_slug"] / prod.name
+            archive = podcasts / "archive" / label / job["podcast_slug"]
+            marker = prod.with_name(f"{job['episode_id']}.empty.json")
             if count == 0:
                 stats["empty"] += 1
                 if prod.exists() and not replace_on_empty:
                     print(f"  [EMPTY] {label_ep}: parked in staging", file=sys.stderr)
                     continue
-                if prod.exists():
-                    archived.parent.mkdir(parents=True, exist_ok=True)
-                    os.replace(prod, archived)
-                # Production held no pairs either: the new marker replaces the old.
-                marker = prod.with_name(f"{job['episode_id']}.empty.json")
-                archived.parent.mkdir(parents=True, exist_ok=True)
-                if marker.exists():
-                    os.replace(marker, archived.with_name(marker.name))
+            # Hold the lock only during installation, never during model calls.
+            with _catalog_lock(podcasts):
+                archive.mkdir(parents=True, exist_ok=True)
                 prod.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(job["empty_marker"], marker)
-                print(f"  [EMPTY] {label_ep}: empty again; marker replaced", file=sys.stderr)
+                _archive_result(prod, archive)
+                _archive_result(marker, archive)
+                if count == 0:
+                    os.replace(job["empty_marker"], marker)
+                else:
+                    os.replace(job["output_path"], prod)
+            if count == 0:
+                print(f"  [EMPTY] {label_ep}: empty marker installed in production", file=sys.stderr)
                 continue
-            archived.parent.mkdir(parents=True, exist_ok=True)
-            if prod.exists():
-                os.replace(prod, archived)
-            old_marker = prod.with_name(f"{job['episode_id']}.empty.json")
-            if old_marker.exists():
-                os.replace(old_marker, archived.with_name(old_marker.name))
-            prod.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(job["output_path"], prod)
             stats["replaced"] += 1
             stats["pairs"] += count
             print(f"  [OK  ] {label_ep}: {count} pairs, old file archived", file=sys.stderr)
@@ -506,13 +548,54 @@ def backfill(
     return stats
 
 
-def purge_archive(podcasts: Path, model: str, podcast: str) -> dict:
-    """Delete ``archive/<model>/<podcast>`` once no production file uses ``model``."""
+def purge_archive(
+    podcasts: Path, model: str, podcast: str, run_id: str | None = None,
+    empty_sha256: list[str] | None = None,
+) -> dict:
+    """Purge a replaced podcast, one run's pairs or explicitly identified markers."""
+    if run_id is not None and empty_sha256 is not None:
+        raise SystemExit("choose either a run ID or empty marker digests")
+    model = split_model(model)[0]
+    if any(not part or part in (".", "..") or "/" in part for part in (model, podcast)):
+        raise SystemExit("invalid archive model or podcast")
+    target = podcasts / "archive" / model / podcast
+    if target.resolve() != podcasts.resolve() / "archive" / model / podcast:
+        raise SystemExit("refusing to purge through an archive symlink")
     conn = _connect(podcasts)
+    if run_id is not None:
+        rows = conn.execute(
+            "SELECT episode_id, path FROM extractions WHERE role = 'prod' "
+            "AND podcast_slug = ? AND run_id = ?", (podcast, run_id),
+        ).fetchall()
+        conn.close()
+        files = []
+        for episode_id, path in rows:
+            archived = target / f"{episode_id}.jsonl"
+            if not archived.exists():
+                continue
+            if any(target.glob(f"{episode_id}.*.jsonl")):
+                raise SystemExit(f"multiple archived attempts for {episode_id}")
+            prod = podcasts / "training_examples" / podcast
+            outputs = [prod / f"{episode_id}{suffix}" for suffix in (".jsonl", ".empty.json")]
+            if [p for p in outputs if p.exists()] != [podcasts / path]:
+                raise SystemExit(f"missing or ambiguous production result for {episode_id}")
+            source, pairs, status = _read_extraction(podcasts / path)
+            old, _, _ = _read_extraction(archived)
+            if (source.get("run_id") != run_id or source.get("episode_id") != episode_id
+                    or source.get("podcast_slug") != podcast
+                    or config_key(source)[0] in ("", model) or config_key(old)[0] != model
+                    or (status == "ok" and not pairs)):
+                raise SystemExit(f"unverified replacement for {episode_id}")
+            files.append(archived)
+        for path in files:
+            path.unlink()
+        return {"deleted": len(files), "path": str(target), "run_id": run_id}
+
     remaining = conn.execute(
         "SELECT COUNT(*) FROM extractions x JOIN configs c USING (config_id) "
-        "WHERE x.role = 'prod' AND c.model = ? AND x.podcast_slug = ?",
-        (split_model(model)[0], podcast),
+        "WHERE x.role = 'prod' AND COALESCE(NULLIF(c.model, ''), 'unknown') = ? "
+        "AND x.podcast_slug = ?",
+        (model, podcast),
     ).fetchone()[0]
     conn.close()
     if remaining:
@@ -520,7 +603,27 @@ def purge_archive(podcasts: Path, model: str, podcast: str) -> dict:
             f"{podcast} still has {remaining} production episode(s) from {model}; "
             "finish the backfill first"
         )
-    target = podcasts / "archive" / split_model(model)[0] / podcast
+    if empty_sha256 is not None:
+        # Legacy zero-pair results from different models may share a directory.
+        # Require every requested digest to match exactly one file before removing any.
+        expected = set(empty_sha256)
+        if not expected or len(expected) != len(empty_sha256):
+            raise SystemExit("expected a nonempty list of distinct marker digests")
+        found = {}
+        for marker in target.glob("*.empty.json"):
+            if marker.is_symlink() or not marker.is_file():
+                continue
+            digest = hashlib.sha256(marker.read_bytes()).hexdigest()
+            if digest not in expected:
+                continue
+            if digest in found:
+                raise SystemExit("ambiguous empty marker digest")
+            found[digest] = marker
+        if found.keys() != expected:
+            raise SystemExit("missing or changed empty marker")
+        for marker in found.values():
+            marker.unlink()
+        return {"deleted": len(found), "path": str(target)}
     if not target.exists():
         return {"deleted": 0, "path": str(target)}
     count = sum(1 for _ in target.glob("*.jsonl"))
@@ -531,8 +634,7 @@ def purge_archive(podcasts: Path, model: str, podcast: str) -> dict:
 GOOD_SQL = (
     "EXISTS (SELECT 1 FROM extractions g JOIN configs gc USING (config_id) "
     "WHERE g.episode_id = e.episode_id AND gc.model = ? AND gc.effort = ? "
-    "AND gc.prompt_sha256 = ? AND (g.role = 'prod' OR "
-    "(g.role = 'staging' AND g.status = 'empty')))"
+    "AND gc.prompt_sha256 = ? AND g.role = 'prod')"
 )
 
 
@@ -545,12 +647,11 @@ def clean_from(conn: sqlite3.Connection, target: tuple) -> str | None:
     """Earliest publish date from which every ready episode is good.
 
     Good means extracted by the target model at the target effort with the
-    current prompt: in production, or tried and parked empty in staging while
-    production keeps an older extraction.
+    current prompt in production, including production empty markers.
     """
     rows = conn.execute(
-        f"SELECT e.published_at, {GOOD_SQL} AS good FROM episodes e "
-        "WHERE e.transcript_ready = 1 ORDER BY e.published_at DESC",
+        f"SELECT substr(e.published_at, 1, 10) AS day, MIN({GOOD_SQL}) FROM episodes e "
+        "WHERE e.transcript_ready = 1 GROUP BY day ORDER BY day DESC",
         good_params(target),
     )
     earliest = None
@@ -558,7 +659,7 @@ def clean_from(conn: sqlite3.Connection, target: tuple) -> str | None:
         if not row[1]:
             break
         earliest = row[0]
-    return earliest[:10] if earliest else None
+    return earliest
 
 
 def _table(headers: list[str], rows: list[list]) -> str:
@@ -568,19 +669,27 @@ def _table(headers: list[str], rows: list[list]) -> str:
 
 
 def completion_rows(
-    conn: sqlite3.Connection, target: tuple, compare_models: list[str], months: int
+    conn: sqlite3.Connection, target: tuple, compare_models: list[str], months: int,
+    history_models: list[str] | None = None,
 ) -> list[list]:
-    """Per (podcast, month): episodes, good, and each compare model's count."""
-    model, _ctx, _backend, effort, prompt = target
+    """Per month, count production targets, matched comparisons and historical coverage."""
+    _, _, _, effort, prompt = target
     cols = [f"SUM({GOOD_SQL})"]
     params: list = list(good_params(target))
     for other in compare_models:
         cols.append(
             "SUM(EXISTS (SELECT 1 FROM extractions v JOIN configs vc USING (config_id) "
             "WHERE v.episode_id = e.episode_id AND vc.model = ? AND vc.effort = ? "
-            "AND vc.prompt_sha256 = ?))"
+            "AND vc.prompt_sha256 = ? AND v.role IN ('prod', 'version', 'archive')))"
         )
         params += [split_model(other)[0], effort, prompt]
+    for other in history_models or ():
+        cols.append(
+            "SUM(EXISTS (SELECT 1 FROM extractions v JOIN configs vc USING (config_id) "
+            "WHERE v.episode_id = e.episode_id AND vc.model = ? "
+            "AND v.role IN ('prod', 'version', 'archive')))"
+        )
+        params.append(split_model(other)[0])
     since = conn.execute(
         "SELECT substr(date(MAX(published_at), 'start of month', ?), 1, 7) FROM episodes",
         (f"-{max(months, 1) - 1} months",),
@@ -602,15 +711,10 @@ def report(
     out_dir: Path | None,
     compare_models: list[str] | None = None,
     months: int = 12,
+    history_models: list[str] | None = None,
 ) -> str:
     conn = _connect(podcasts)
     synced = conn.execute("SELECT value FROM meta WHERE key = 'synced_at'").fetchone()
-    target_row = conn.execute(
-        "SELECT config_id, label FROM configs WHERE model = ? AND context = ? "
-        "AND backend = ? AND effort = ? AND prompt_sha256 = ?",
-        target,
-    ).fetchone()
-    target_id = target_row["config_id"] if target_row else None
     out = [f"# LoRACast catalog report", "", f"Catalog synced {synced[0] if synced else '?'}. "
            f"Target configuration: `{config_label(target)}`.", ""]
 
@@ -633,9 +737,13 @@ def report(
         f"SELECT COUNT(*) FROM episodes e WHERE transcript_ready = 1 AND {GOOD_SQL}",
         good_params(target),
     ).fetchone()[0]
-    out += [f"Production is in the target configuration for every episode published "
-            f"from **{since or 'no date yet'}** onward. Good episodes overall: {good} of "
-            f"{totals['ready']}.", ""]
+    coverage = (
+        f"Every ready episode published from **{since}** onward has a production "
+        "result in the target configuration."
+        if since else "No complete publication date range reaches the latest episode yet."
+    )
+    out += [f"{coverage} Overall, {good} of {totals['ready']} ready episodes have "
+            "a production result in the target configuration.", ""]
 
     rows = conn.execute(
         "SELECT c.label, x.role, COUNT(*) AS files, SUM(x.status = 'ok') AS ok, "
@@ -680,18 +788,21 @@ def report(
                                [[r["podcast_slug"], r["year"], r["remaining"]] for r in cells])]
         pending = {r["podcast_slug"] for r in cells}
         ready = sorted(p for p in archived if p not in pending)
-        out += ["", "Archived files ready to purge (podcast fully replaced): "
+        out += ["", "Archived results retained for fully replaced podcasts: "
                 + (", ".join(f"{p} ({archived[p]})" for p in ready) if ready else "none") + ".", ""]
         parked = sorted(str(p.relative_to(podcasts)) for p in (podcasts / "staging").glob("*/*.empty.json"))
         out += [f"Backfill episodes parked after an empty reply: {len(parked)}.", ""]
 
     compare_models = compare_models or []
-    comp = completion_rows(conn, target, compare_models, months)
+    history_models = history_models or []
+    comp = completion_rows(conn, target, compare_models, months, history_models)
     headers = ["Podcast", "Month", "Episodes", f"{target[0]} {target[3]}"] + [
         f"{m} {target[3]}" for m in compare_models
-    ]
+    ] + [f"{m} (historical)" for m in history_models]
     out += [f"## Completion by podcast and month (last {months} months)", "",
-            "Counts episodes extracted with the current prompt at the target effort.", "",
+            "Counts distinct episodes, including empty results. The production target and "
+            "matched comparisons use the current prompt and target effort. Historical "
+            "columns include all prompts and efforts, including unrecorded values.", "",
             _table(headers, comp), ""]
 
     recent = conn.execute(
