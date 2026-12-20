@@ -73,11 +73,11 @@ to collect another model's results. Catalog backfills archive the previous
 production result before installing its replacement. Only production
 results count toward target coverage.
 
-**The spec is the product.** `loracast/extract/prompt.md` defines the
-quality bar: reasoning pairs (claim → mechanism → evidence → implication),
-standalone questions with no dangling referents, time-anchored when
-time-sensitive, grounded in the transcript with explicit anti-hallucination
-rules (no fabricated quotes, no precision drift). Silence beats slop.
+**The spec is the product.** The [extraction prompt](../loracast/extract/prompt.md)
+asks for a standalone question and a grounded explanation. A strong answer
+shows how a mechanism changes someone's options or an outcome. The
+[Opus and Fable study](opus-fable-ablation.md) explains why the prompt
+asks for that extra step while discouraging formulaic conclusions.
 
 ## Train and eval
 

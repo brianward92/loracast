@@ -1,18 +1,29 @@
 # LoRACast
 
-Build and evaluate LoRA adapters from podcast transcripts.
+LoRACast turns podcast transcripts into reasoning exercises for fine-tuning
+language models. It discovers episodes from RSS, looks for publisher
+transcripts and YouTube captions, and can transcribe audio locally with
+Whisper. An LLM then writes standalone questions and answers. On Apple
+Silicon, you can train a LoRA adapter with [mlx-lm](https://github.com/ml-explore/mlx-lm)
+and compare it with the base model on held-out answers.
 
-LoRACast is a small end-to-end pipeline: it discovers podcast episodes from
-RSS, acquires transcripts (official transcript pages first, official YouTube
-captions next, local Whisper ASR as a fallback), extracts reasoning Q&A pairs
-from them with an LLM, fine-tunes a LoRA adapter with
-[mlx-lm](https://github.com/ml-explore/mlx-lm) on Apple Silicon, and scores
-the adapter against the base model by negative log-likelihood on a held-out
-split.
+[Install](#install) · [Quickstart](#quickstart) · [Results](#results) · [Opus vs. Fable study](docs/opus-fable-ablation.md) · [Documentation](docs/README.md)
 
-NLL measures predictive fit on the corpus — how much better the adapter
-predicts held-out transcript-derived text than the base model — not
-expertise. (And LoRACast is unrelated to LoRa radio.)
+## The buyer has to sell the decision, too
+
+A retailer's shelf is full. To stock a new product, the buyer has to
+drop an existing one. In our study, Claude Opus 5.5 and Fable 5.2 both
+explained why a supplier needs to show that the new product deserves
+that space.
+
+Fable followed the buyer into the next meeting. The buyer has to defend
+the swap to management. The supplier can help by bringing a side-by-side
+comparison of expected sales and profit margins for both products.
+
+**What will the person I persuade have to explain to someone else?**
+An engineer proposing a new database can ask the same question about
+the team lead who has to justify the migration budget. That's the kind
+of transfer LoRACast aims to teach.
 
 ## Install
 
@@ -263,9 +274,46 @@ with a minimal `PATH`.
 
 ## Results
 
-No end-to-end run has been published yet. When one is, the base and adapter
-NLL per token on the held-out test split, the token counts, and the training
-configuration will be reported here.
+### Opus 5.5 vs. Fable 5.2
+
+We ran both extractors at high effort with the same prompt specification
+on **1,326 episodes from seven shows** published April 1 through December
+20, 2026. With the model names hidden, one AI reviewer graded a randomly
+chosen pair from each model on each of 210 episodes. A strong answer had
+to explain a mechanism, ground it in the transcript and show why it mattered.
+
+| Measure | Opus 5.5 | Fable 5.2 |
+| --- | ---: | ---: |
+| Q&A pairs across all episodes | 5,927 | 6,559 |
+| Usable without substantive edits, including strong | 182 of 210 | 185 of 210 |
+| Strong | 99 of 210 (47.1%) | 132 of 210 (62.9%) |
+| Wins on 189 shared lessons, with 50 ties | 52 | 87 |
+| API equivalent per retained pair on 684 episodes with usage logs | 4.58¢ | 9.28¢ |
+
+**Fable produced 33 more strong examples and only three more usable
+examples** in the sample. It also cost about twice as much per retained
+pair. Our recommendation is to keep comparing the models on new
+episodes and test the training benefit before regenerating the archive.
+
+The review also changed the [extraction prompt](loracast/extract/prompt.md).
+Fable began its final sentence with “The implication is” in 54.1% of
+answers. We asked it to explain whose options change and let the
+consequence emerge naturally. In a separate run on 153 March episodes,
+**none of 828 answers** used that ending. The episodes differed, so this
+comparison alone can't tell us how much of the change came from the prompt.
+
+### Does the reasoning transfer?
+
+The [full study](docs/opus-fable-ablation.md) documents the model settings,
+grading method and costs. The [proposed LoRA ablation](docs/opus-fable-ablation.md#the-lora-ablation)
+would compare base Gemma 4 with three adapters trained on Opus examples,
+Fable examples or a curated mix. Each adapter would get the same budget
+of answer tokens. Entire episodes would stay together in one split.
+
+No adapters were trained for this study. `loracast eval` measures how well
+the model predicts held-out answers using negative log-likelihood (NLL)
+per token. Testing whether the model can apply the reasoning to a new
+situation also requires independent questions.
 
 ## Content and rights
 
@@ -318,9 +366,10 @@ process in [SECURITY.md](SECURITY.md).
 
 ## Design notes
 
-See [docs/writeup.md](docs/writeup.md) for the architecture: acquisition
-strategy ordering and upgrade semantics, extraction quality bar, and the
-deterministic hash-based dataset splits.
+The [design notes](docs/writeup.md) explain how LoRACast chooses and
+upgrades transcripts, validates extracted pairs and assigns examples to
+dataset splits. The [documentation index](docs/README.md) also links to
+the source registry reference and the extraction study.
 
 ## License
 

@@ -73,13 +73,16 @@ crisp, non-obvious piece of reasoning I'd want my trainee to internalize."
 
 ### Answer
 - **2-5 sentences** (roughly 40-150 words). Not a single phrase, not a wall.
-- **Claim → mechanism → recent-event evidence → implication** structure.
-  State the thesis, explain the causal or economic chain that makes it true,
-  anchor it to a specific recent event from the transcript (dates, named
-  actors, concrete numbers), then name what it implies for markets, policy,
-  technology, or behavior. The recent-event anchor is load-bearing — it
-  turns an abstract mechanism into a worked example the model can later
-  pattern-match against new events.
+- **Make the reasoning transferable.** Explain the claim and the mechanism
+  behind it. Ground the explanation in a specific recent event from the transcript.
+  Follow the mechanism one step further when the evidence allows. Whose
+  options change, what constraint do they face, and how does that affect a
+  decision or outcome? A reader should be able to use the reasoning in a
+  different situation. Stop where the evidence stops.
+- **Let the consequence follow naturally.** Work it into the explanation or
+  state directly what changes and why. Avoid stock endings such as
+  "The implication is" and repeated transitions across answers. Omit a
+  closing summary if the consequence is already clear.
 - **Grounded in the transcript** — do not invent facts, statistics, or
   dates. You may synthesize across multiple statements in the same episode,
   but every supporting claim (especially numbers) must appear in the
@@ -136,9 +139,11 @@ event, not a textbook lookup.
 3. **For each thread, draft a Q in standalone reasoning shape.** If you
    cannot name all entities without referring to "the guest" / "the episode",
    the thread is not extraction-ready — skip it.
-4. **Compose an A.** Claim → mechanism → implication. 2-5 sentences.
-5. **Self-review each pair.** Would an expert label this A+? If not B+ or
-   above, cut.
+4. **Compose an A.** Explain the mechanism, evidence and consequence in
+   2-5 sentences. Let the order follow the question.
+5. **Self-review each pair.** Check that the consequence follows from the
+   source. Rewrite formulaic endings and cut repeated conclusions. Would an
+   expert label this A+? If not B+ or above, cut.
 6. **Dedup.** If two pairs cover the same core insight, keep the stronger.
 7. **Cap at 10.** Keep the top-N by quality, not the first-N by order.
 
