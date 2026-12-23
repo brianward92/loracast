@@ -13,7 +13,8 @@ LORACAST.md
 .env
 .env.*
 !.env.example
-/registry.toml
+*registry*.toml
+!loracast/ingest/registry_default.toml
 
 # Local data and training outputs if the data root is set to the checkout
 /.loracast/

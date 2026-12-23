@@ -16,11 +16,10 @@ attempt (including failures and rejections), are recorded in
 lock keeps concurrent runs from interleaving; stale in-progress rows are
 requeued after 30 minutes.
 
-**Strategy ordering.** The default order is `official_site`,
-`official_youtube`, `asr` — the publisher's own transcript page first, then
-captions from the show's own YouTube channel or playlist, then local Whisper
-ASR as the last resort. The ordering encodes trust: publisher transcripts are
-human-edited; captions are usually machine-generated; ASR is ours.
+**Strategy ordering.** All [seven study feeds](registry.md#study-feeds)
+use RSS for discovery. By default, LoRACast looks for a publisher's
+transcript page, then captions from a configured YouTube channel or
+playlist. If neither succeeds, it can transcribe the audio with Whisper.
 
 A fourth strategy, `apple_podcasts`, is implemented but opt-in. It is never
 part of a default order. It runs only for a source that names it in an
@@ -32,12 +31,11 @@ skipped. A source that publishes no transcript page can set
 instead of writing an order out by hand. See [registry.md](registry.md) for
 the full key reference.
 
-**Machine → official upgrades.** Publishers often post transcripts days
-after an episode ships. Episodes served by a machine transcript are
-re-checked (for 21 days) against the official strategies, and the canonical
-transcript is repointed when a genuine human transcript appears — without
-deleting the ASR artifact or its attempt history, and never laterally
-swapping one machine transcript for another.
+**Transcript upgrades.** For 21 days after publication, LoRACast
+[checks for alternatives](registry.md#strategy-order) to transcripts
+flagged as machine generated. A replacement updates the selected
+transcript and preserves earlier artifacts and attempts. These flags
+record the acquisition method. They cannot establish human authorship.
 
 **Watchdogs, not just timeouts.** `urlopen`'s timeout bounds a single
 socket read, so a slow-trickling CDN can hold a connection open forever. A
@@ -46,8 +44,8 @@ SIGALRM watchdog caps each episode's wall-clock budget, and it raises a
 strategies can't swallow it — a hung fetch unwinds to the per-episode
 handler instead of being mistaken for a merely-failed strategy.
 
-**Source policy.** Each registry entry carries `allowed_domains` and
-`forbidden_terms`. These gate the `official_site` strategy: a candidate
+**Source policy.** A registry entry can include `allowed_domains` and
+`forbidden_terms` for the `official_site` strategy. A candidate
 transcript link whose host is not in the allowlist is skipped during link
 resolution, a fetched transcript URL outside the allowlist aborts that
 episode's acquisition, and so does a `forbidden_terms` substring found in the
@@ -67,8 +65,8 @@ runner. Model output is treated as untrusted: only lines that parse as a
 valid two-turn messages object survive, capped at 10 pairs per episode.
 
 **Retries and comparisons.** Each output directory holds one result per
-episode. Regular extraction skips existing JSONL files and empty markers.
-Use `--retry-empty` to retry empty markers or a separate output directory
+episode. Regular extraction skips existing JSONL files and empty markers,
+even after a transcript upgrade. Use `--retry-empty` to retry empty markers or a separate output directory
 to collect another model's results. Catalog backfills archive the previous
 production result before installing its replacement. Only production
 results count toward target coverage.

@@ -1,5 +1,6 @@
-# Podcast source registry. Both shows are NPR feeds that publish official
-# transcripts, so the default install ingests real data with stdlib only.
+# Fixed public examples for the Opus and Fable study.
+# To add shows, edit $LORACAST_DATA/registry.toml outside the checkout.
+# See docs/registry.md for the source settings and optional dependencies.
 
 [[sources]]
 slug = "planet-money"
@@ -7,6 +8,7 @@ name = "Planet Money"
 adapter = "rss_html"
 feed_url = "https://www.npr.org/rss/podcast.php?id=510289"
 homepage_url = "https://www.npr.org/podcasts/510289/planet-money"
+strategy_order = ["official_site", "asr"]
 allowed_domains = ["npr.org", "www.npr.org", "feeds.npr.org"]
 transcript_link_keywords = ["transcript", "full transcript", "episode transcript"]
 forbidden_terms = ["do not scrape", "automated access prohibited", "not for redistribution"]
@@ -17,6 +19,60 @@ name = "The Indicator from Planet Money"
 adapter = "rss_html"
 feed_url = "https://www.npr.org/rss/podcast.php?id=510325"
 homepage_url = "https://www.npr.org/podcasts/510325/the-indicator-from-planet-money"
+strategy_order = ["official_site", "asr"]
 allowed_domains = ["npr.org", "www.npr.org", "feeds.npr.org"]
 transcript_link_keywords = ["transcript", "full transcript", "episode transcript"]
 forbidden_terms = ["do not scrape", "automated access prohibited", "not for redistribution"]
+
+[[sources]]
+slug = "npr-politics"
+name = "The NPR Politics Podcast"
+adapter = "rss_html"
+feed_url = "https://www.npr.org/rss/podcast.php?id=510310"
+homepage_url = "https://www.npr.org/podcasts/510310/npr-politics-podcast"
+strategy_order = ["official_site", "asr"]
+allowed_domains = ["npr.org", "www.npr.org", "feeds.npr.org"]
+transcript_link_keywords = ["transcript", "full transcript", "episode transcript"]
+forbidden_terms = ["do not scrape", "automated access prohibited", "not for redistribution"]
+
+[[sources]]
+slug = "consider-this"
+name = "Consider This from NPR"
+adapter = "rss_html"
+feed_url = "https://www.npr.org/rss/podcast.php?id=510355"
+homepage_url = "https://www.npr.org/podcasts/510355/considerthis"
+strategy_order = ["official_site", "asr"]
+allowed_domains = ["npr.org", "www.npr.org", "feeds.npr.org"]
+transcript_link_keywords = ["transcript", "full transcript", "episode transcript"]
+forbidden_terms = ["do not scrape", "automated access prohibited", "not for redistribution"]
+
+[[sources]]
+slug = "up-first"
+name = "Up First from NPR"
+adapter = "rss_html"
+feed_url = "https://www.npr.org/rss/podcast.php?id=510318"
+homepage_url = "https://www.npr.org/podcasts/510318/up-first"
+strategy_order = ["official_site", "asr"]
+allowed_domains = ["npr.org", "www.npr.org", "feeds.npr.org"]
+transcript_link_keywords = ["transcript", "full transcript", "episode transcript"]
+forbidden_terms = ["do not scrape", "automated access prohibited", "not for redistribution"]
+
+[[sources]]
+slug = "short-wave"
+name = "Short Wave"
+adapter = "rss_html"
+feed_url = "https://www.npr.org/rss/podcast.php?id=510351"
+homepage_url = "https://www.npr.org/podcasts/510351/short-wave"
+strategy_order = ["official_site", "asr"]
+allowed_domains = ["npr.org", "www.npr.org", "feeds.npr.org"]
+transcript_link_keywords = ["transcript", "full transcript", "episode transcript"]
+forbidden_terms = ["do not scrape", "automated access prohibited", "not for redistribution"]
+
+[[sources]]
+slug = "prof-g-markets"
+name = "Prof G Markets"
+adapter = "rss_html"
+feed_url = "https://feeds.megaphone.fm/profgmarkets"
+homepage_url = "https://podcasts.voxmedia.com/show/prof-g-markets"
+youtube_channel_handle = "@ProfGMarkets"
+strategy_order = ["official_youtube", "asr"]

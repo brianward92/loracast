@@ -11,9 +11,10 @@ follows a retail buyer from a crowded shelf to a meeting with management.
 It asks what makes one explanation more useful than another when both
 get the facts right.
 
-The study covered 1,326 episodes from seven shows. In a sample of 210
-episodes, one AI reviewer gave a strong rating to 63% of Fable examples
-and 47% of Opus examples. Fable cost about twice as much per retained pair.
+The study covered 1,326 episodes from [seven shows](../README.md#podcasts-in-the-study).
+In a sample of 210 episodes, one AI reviewer gave a strong rating to 63%
+of Fable examples and 47% of Opus examples. Fable cost about twice as
+much per retained pair.
 
 | Question | Where to look |
 | --- | --- |
@@ -29,8 +30,9 @@ from a different set of episodes.
 
 ## Source registry
 
-Use the [registry reference](registry.md) to add a podcast or change how
-LoRACast looks for transcripts. The [worked examples](registry.md#worked-example)
+See the [packaged examples](registry.md#study-feeds) or use the
+[registry reference](registry.md) to configure your own local sources.
+The [worked examples](registry.md#worked-example)
 show how to configure a publisher with its own transcript pages and a
 video-first show. The [key reference](registry.md#every-key) lists defaults
 and requirements for each source.

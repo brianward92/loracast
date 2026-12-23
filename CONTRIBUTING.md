@@ -1,7 +1,10 @@
 # Contributing to LoRACast
 
-Thanks for your interest. Bug reports, small fixes, and new source-registry
-recipes are all welcome.
+Bug reports, small fixes and improvements to transcript acquisition are
+welcome. The [seven study feeds](README.md#podcasts-in-the-study) form a
+fixed example set. Add other shows to your [local registry](docs/registry.md#where-the-registry-comes-from)
+outside the checkout. Use fictional shows and example.org URLs in issues,
+tests and new examples.
 
 ## Getting set up
 
@@ -73,9 +76,8 @@ recorded-HTTP layer.
 - Do not commit personal paths, hostnames, email addresses, API keys, or any
   other credential. Use `$LORACAST_DATA`, `~/.loracast`, and
   `/path/to/loracast` as placeholders in docs and examples.
-- Before you add a podcast to the example registry, check that show's terms
-  of service and copyright. See the "Content and rights" section of the
-  README.
+- Keep local registries, source lists and run logs out of contributions.
+  Review [content and rights](README.md#content-and-rights) before using a feed.
 
 ## Reporting problems
 

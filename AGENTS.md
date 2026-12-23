@@ -3,6 +3,14 @@
 This repository is public. Keep private data out of it: no podcast corpus,
 transcripts, extracted pairs, private registries, or host-specific paths.
 
+## Public examples
+
+Keep the [seven study feeds](README.md#podcasts-in-the-study) fixed.
+Add other shows only to a local registry outside this repository. Never
+copy a local registry into the package or disclose additional sources
+in documentation, tests, reports, logs, issues or commit messages.
+Use synthetic names and example.org URLs for new fixtures.
+
 ## Where the data is
 
 Everything a run produces lives under `$LORACAST_DATA` (default

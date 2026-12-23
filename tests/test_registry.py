@@ -11,6 +11,18 @@ from loracast.ingest.registry import (
     load_registry,
     user_registry_path,
 )
+from loracast.ingest.strategies import official_strategy_order
+
+# Only the packaged example is fixed. Users can supply any local registry.
+STUDY_SLUGS = (
+    "planet-money",
+    "the-indicator",
+    "npr-politics",
+    "consider-this",
+    "up-first",
+    "short-wave",
+    "prof-g-markets",
+)
 
 SECOND_REGISTRY = """
 [[sources]]
@@ -27,11 +39,27 @@ class RegistryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.dict(os.environ, {"LORACAST_DATA": tmp}):
                 config = load_registry()
-        slugs = [source["slug"] for source in config["sources"]]
-        self.assertEqual(slugs, ["planet-money", "the-indicator"])
-        for source in config["sources"]:
+        sources = config["sources"]
+        self.assertCountEqual([s["slug"] for s in sources], STUDY_SLUGS)
+        self.assertEqual(len({s["feed_url"] for s in sources}), len(STUDY_SLUGS))
+        for source in sources:
             self.assertEqual(source["adapter"], "rss_html")
             self.assertTrue(source["feed_url"].startswith("https://"))
+
+    def test_packaged_transcript_methods(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"LORACAST_DATA": tmp}):
+                sources = load_registry()["sources"]
+        for source in sources:
+            with self.subTest(slug=source["slug"]):
+                methods = official_strategy_order(source)
+                if source["slug"] == "prof-g-markets":
+                    self.assertEqual(methods, ["official_youtube"])
+                    self.assertEqual(source["youtube_channel_handle"], "@ProfGMarkets")
+                else:
+                    self.assertEqual(methods, ["official_site"])
+                    self.assertIn("www.npr.org", source["allowed_domains"])
+                    self.assertIn("transcript", source["transcript_link_keywords"])
 
     def test_default_registry_text_is_readable_toml(self) -> None:
         self.assertIn("[[sources]]", default_registry_text())
@@ -58,14 +86,16 @@ class RegistryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.dict(os.environ, {"LORACAST_DATA": tmp}):
                 self.assertEqual(user_registry_path(), Path(tmp) / "registry.toml")
-                self.assertEqual(
-                    [s["slug"] for s in load_registry()["sources"]],
-                    ["planet-money", "the-indicator"],
+                packaged = default_registry_text()
+                self.assertCountEqual(
+                    [s["slug"] for s in load_registry()["sources"]], STUDY_SLUGS
                 )
                 (Path(tmp) / "registry.toml").write_text(SECOND_REGISTRY)
                 self.assertEqual(
                     [s["slug"] for s in load_registry()["sources"]], ["other-show"]
                 )
+                self.assertEqual(default_registry_text(), packaged)
+                self.assertNotIn("other-show", packaged)
 
     def test_rejects_source_missing_required_key(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

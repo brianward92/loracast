@@ -3,16 +3,37 @@
 The registry is a TOML file that lists the podcasts LoRACast ingests. Each
 show is one `[[sources]]` block.
 
+## Study feeds
+
+The [seven study shows](../README.md#podcasts-in-the-study) are the fixed
+examples in [`registry_default.toml`](../loracast/ingest/registry_default.toml).
+All seven use RSS to find episodes. The transcript path depends on the show.
+
+| Shows | First choice | Fallback |
+| --- | --- | --- |
+| Six NPR shows | Follow the episode's link to an NPR transcript page | Local Whisper |
+| Prof G Markets | Match an episode to the official YouTube channel and read English captions | Local Whisper |
+
+The NPR path uses the standard library. Captions require the `youtube`
+extra and local transcription requires `asr`. Apple Podcasts is an
+[opt-in strategy](#apple-podcasts-opt-in). Check [content and rights](../README.md#content-and-rights)
+before fetching or reusing material.
+
+To select one example, use its slug from the table in the README.
+
+```sh
+loracast ingest run --source planet-money --limit-per-source 3 --skip-asr
+```
+
 ## Where the registry comes from
 
 LoRACast resolves the registry in this order:
 
-1. `loracast ingest --registry PATH` — the file you name, if you name one.
+1. `loracast ingest run --registry PATH` selects the file you name.
    LoRACast exits with an error if that file does not exist.
 2. `$LORACAST_DATA/registry.toml` — your own registry, if that file exists.
    `$LORACAST_DATA` defaults to `~/.loracast`.
-3. The example registry packaged inside loracast
-   (`loracast/ingest/registry_default.toml`), which holds two NPR shows.
+3. The [packaged study feeds](#study-feeds) apply when neither file is selected.
 
 To get an editable copy of the example:
 
@@ -20,15 +41,13 @@ To get an editable copy of the example:
 loracast ingest init-registry
 ```
 
-It writes `$LORACAST_DATA/registry.toml` and prints the path. It refuses to
-overwrite an existing file unless you pass `--force`.
+This writes `$LORACAST_DATA/registry.toml` and prints the path. Edit that
+file outside the checkout to add shows. LoRACast reads the entire local
+list in place of the packaged examples. It never copies local additions
+back into the package.
 
-```sh
-loracast ingest init-registry --force   # replace my registry with the example
-```
-
-After you edit the file, run `loracast ingest run`. You never need to be in
-the repository directory, and you never need to pass `--registry`.
+If you already have a registry, edit it directly. Using `--force` replaces
+the entire file, including any custom sources, with the packaged examples.
 
 ## File shape
 
@@ -74,7 +93,7 @@ Restrict a run to one source with `loracast ingest run --source example-show`
 
 | key | required | type | default | what it does |
 |---|---|---|---|---|
-| `strategy_order` | optional | list of strings | see "Strategy order" below | Explicit acquisition order for this source. It replaces the default order completely. Valid names: `official_site`, `official_youtube`, `apple_podcasts`, `asr`. An unrecognized name is silently skipped, so a typo quietly removes a strategy. |
+| `strategy_order` | optional | list of strings | see "Strategy order" below | Orders online methods for this show. Use `official_site`, `official_youtube` or `apple_podcasts`. The pipeline handles `asr` separately. It skips unrecognized names. |
 | `official_youtube_only` | optional | boolean | `false` | Drops `official_site` from the default order, leaving `official_youtube` then `asr`. It also makes `official_site` return nothing even if your own `strategy_order` names it. Use it for shows that publish no transcript page. |
 | `transcript_link_keywords` | optional | list of strings | `[]` | Lowercase substrings matched against the visible text of `<a>` links on the episode page. The first link whose text contains any of them, and whose host passes `allowed_domains`, is fetched as the transcript. **With an empty list nothing ever matches, so `official_site` can never succeed.** Links whose final path segment is `transcript`, `transcripts`, or empty are skipped as site landing pages rather than per-episode transcripts. |
 | `allowed_domains` | optional | list of strings | `[]` (no restriction) | Exact hostname allowlist. Transcript link candidates on other hosts are skipped during link resolution, and a transcript URL outside the list aborts that episode with `domain not allowed by source policy`. Matching is an exact string comparison against the URL host, so it is not a suffix match: list `example.com` and `www.example.com` separately if you need both. |
@@ -128,13 +147,17 @@ With no `strategy_order` key, the order is:
 | `false` (default) | `official_site`, `official_youtube`, `asr` |
 | `true` | `official_youtube`, `asr` |
 
-LoRACast tries each strategy in turn and stops at the first that returns a
-transcript. `apple_podcasts` is never in a default order.
+LoRACast tries the configured online sources in order. If none supplies
+a usable transcript and the episode has audio, the pipeline queues local
+transcription. Moving or omitting `asr` in the list does not change this
+final stage. Use `--skip-asr` to skip it.
 
-Machine-generated transcripts (YouTube captions, Apple transcripts, ASR) are
-provisional. For 21 days after an episode is first served that way, LoRACast
-re-checks the official strategies — the same order with `asr` removed — and
-repoints the canonical transcript if a genuine publisher transcript appears.
+For 21 days after publication, each run checks for a better source for
+episodes marked as machine transcribed (Whisper and Apple). A publisher
+page or an official channel's captions can replace the selected text.
+YouTube captions may be automatic. The original artifacts and attempt
+history remain available. [Existing Q&A files](writeup.md#extract) stay
+in place when the selected transcript changes.
 
 ## Worked example
 
@@ -175,7 +198,8 @@ strategy_order = ["official_youtube", "apple_podcasts", "asr"]
    visible text of that link — that text is what
    `transcript_link_keywords` has to match — and the hostname the link
    points at, which goes in `allowed_domains`.
-3. Write the `[[sources]]` block into `$LORACAST_DATA/registry.toml`.
+3. Write the `[[sources]]` block into your local `$LORACAST_DATA/registry.toml`
+   outside the checkout. Keep the packaged study list fixed.
 4. Test on a few episodes before you commit to a full backfill:
 
    ```sh
@@ -189,5 +213,5 @@ strategy_order = ["official_youtube", "apple_podcasts", "asr"]
    `transcript_link_keywords` list that does not match the real link text,
    an `allowed_domains` list that is missing the transcript host, or a
    `forbidden_terms` hit.
-6. Before you add a source, check that show's terms of service and
-   copyright. See the "Content and rights" section of the README.
+6. Check the publisher's terms and copyright before using a source.
+   See [content and rights](../README.md#content-and-rights).

@@ -7,7 +7,7 @@ Whisper. An LLM then writes standalone questions and answers. On Apple
 Silicon, you can train a LoRA adapter with [mlx-lm](https://github.com/ml-explore/mlx-lm)
 and compare it with the base model on held-out answers.
 
-[Install](#install) · [Quickstart](#quickstart) · [Results](#results) · [Opus vs. Fable study](docs/opus-fable-ablation.md) · [Documentation](docs/README.md)
+[Podcasts](#podcasts-in-the-study) · [Install](#install) · [Quickstart](#quickstart) · [Results](#results) · [Opus vs. Fable study](docs/opus-fable-ablation.md) · [Documentation](docs/README.md)
 
 ## The buyer has to sell the decision, too
 
@@ -24,6 +24,29 @@ comparison of expected sales and profit margins for both products.
 An engineer proposing a new database can ask the same question about
 the team lead who has to justify the migration budget. That's the kind
 of transfer LoRACast aims to teach.
+
+## Podcasts in the study
+
+The [Opus and Fable comparison](docs/opus-fable-ablation.md) covered
+1,326 episodes from these seven shows. The [example registry](loracast/ingest/registry_default.toml)
+ships with their public feed links. Publishers change their feeds over
+time, so a fresh run may find a different set of episodes.
+
+| Podcast | Source slug | Feed |
+| --- | --- | --- |
+| [Planet Money](https://www.npr.org/podcasts/510289/planet-money) | `planet-money` | [RSS](https://www.npr.org/rss/podcast.php?id=510289) |
+| [The Indicator from Planet Money](https://www.npr.org/podcasts/510325/the-indicator-from-planet-money) | `the-indicator` | [RSS](https://www.npr.org/rss/podcast.php?id=510325) |
+| [The NPR Politics Podcast](https://www.npr.org/podcasts/510310/npr-politics-podcast) | `npr-politics` | [RSS](https://www.npr.org/rss/podcast.php?id=510310) |
+| [Consider This from NPR](https://www.npr.org/podcasts/510355/considerthis) | `consider-this` | [RSS](https://www.npr.org/rss/podcast.php?id=510355) |
+| [Up First from NPR](https://www.npr.org/podcasts/510318/up-first) | `up-first` | [RSS](https://www.npr.org/rss/podcast.php?id=510318) |
+| [Short Wave](https://www.npr.org/podcasts/510351/short-wave) | `short-wave` | [RSS](https://www.npr.org/rss/podcast.php?id=510351) |
+| [Prof G Markets](https://podcasts.voxmedia.com/show/prof-g-markets) | `prof-g-markets` | [RSS](https://feeds.megaphone.fm/profgmarkets) |
+
+The six NPR examples look for a transcript on the episode page. Prof G
+Markets uses [the show's YouTube channel](https://www.youtube.com/@ProfGMarkets)
+for captions. Both paths can fall back to local Whisper transcription.
+See [transcript acquisition](#transcript-acquisition) for the optional
+dependencies and [content and rights](#content-and-rights) before ingesting.
 
 ## Install
 
@@ -87,8 +110,8 @@ export LORACAST_DATA="$HOME/.loracast"
 #    Edit that file to add your own shows — see docs/registry.md.
 loracast ingest init-registry
 
-# 2. Pull transcripts for the sources in the registry
-loracast ingest run --limit-per-source 5
+# 2. Start with five episodes from one feed, without local transcription.
+loracast ingest run --source planet-money --limit-per-source 5 --skip-asr
 
 # 3. Extract Q&A training pairs. This calls an LLM — read "LLM backends"
 #    below before you run it.
@@ -102,13 +125,16 @@ loracast train
 loracast eval
 ```
 
-Step 1 is optional. If `$LORACAST_DATA/registry.toml` does not exist,
-`loracast ingest run` falls back to the example registry that ships inside
-the package — the two NPR shows, Planet Money and The Indicator. Run
-`init-registry` when you want to edit the source list. It refuses to
-overwrite an existing registry unless you pass `--force`.
+Step 1 is optional. Without a local registry, LoRACast uses the
+[seven study feeds](#podcasts-in-the-study). Repeat `--source` to select
+several shows or omit it to process every show in the selected registry.
+Remove `--skip-asr` to enable local transcription with the `asr` extra.
 
-`loracast ingest --registry PATH` reads any registry file you name and takes
+Keep additions in `$LORACAST_DATA/registry.toml` outside the checkout.
+An existing file takes precedence and stays intact across updates.
+`init-registry --force` replaces that file with the packaged examples.
+
+`loracast ingest run --registry PATH` reads the file you name and takes
 precedence over both the per-user file and the built-in example.
 
 `loracast ingest status` and `loracast ingest manifest` report coverage and
@@ -125,8 +151,10 @@ and a worked example.
 
 ## Transcript acquisition
 
-For each episode, LoRACast tries acquisition strategies in order and stops at
-the first one that returns a transcript. The default order is:
+The RSS feed identifies episodes and provides audio links. Each show can
+set its own [order and settings](docs/registry.md#strategy-order) for
+finding text. LoRACast accepts the first usable transcript. By default it
+tries the following methods in order.
 
 1. `official_site` — the transcript page linked from the episode page.
 2. `official_youtube` — captions from the show's own YouTube channel or
@@ -134,12 +162,9 @@ the first one that returns a transcript. The default order is:
 3. `asr` — local Whisper transcription of the episode audio (needs the `asr`
    extra).
 
-A fourth strategy, `apple_podcasts`, exists but is **not** in the default
-order. It runs only if a source sets `strategy_order` explicitly and names
-it, and it also needs that source's `apple_podcast_id`.
-
-The valid strategy names are `official_site`, `official_youtube`,
-`apple_podcasts`, and `asr`.
+To opt into Apple Podcasts, include `apple_podcasts` in the show's
+`strategy_order` and supply its `apple_podcast_id`. Local transcription
+runs in a separate final stage. Use `--skip-asr` to disable it.
 
 ## LLM backends
 
@@ -277,10 +302,11 @@ with a minimal `PATH`.
 ### Opus 5.5 vs. Fable 5.2
 
 We ran both extractors at high effort with the same prompt specification
-on **1,326 episodes from seven shows** published April 1 through December
-20, 2026. With the model names hidden, one AI reviewer graded a randomly
-chosen pair from each model on each of 210 episodes. A strong answer had
-to explain a mechanism, ground it in the transcript and show why it mattered.
+on **1,326 episodes** from the [seven study shows](#podcasts-in-the-study)
+published April 1 through December 20, 2026. With the model names hidden,
+one AI reviewer graded a randomly chosen pair from each model on each of
+210 episodes. A strong answer had to explain a mechanism, ground it in the
+transcript and show why it mattered.
 
 | Measure | Opus 5.5 | Fable 5.2 |
 | --- | ---: | ---: |
@@ -317,18 +343,17 @@ situation also requires independent questions.
 
 ## Content and rights
 
-LoRACast ships no transcripts and no model weights. It ships code and an
-example registry that names two public podcast feeds.
+The [seven examples](#podcasts-in-the-study) identify public feeds. The
+package excludes episode audio, transcripts, extracted datasets and model
+weights. The code license grants no rights to podcast content.
 
-Everything the tool downloads — feed metadata, transcript pages, captions,
-audio, and ASR output — is written to your own machine under
-`$LORACAST_DATA`. LoRACast uploads nothing, and publishes nothing. The one
-exception is extraction, which sends transcript text to whichever LLM backend
-you choose.
+Ingestion contacts the configured publishers and services. Downloads and
+outputs stay under `$LORACAST_DATA`. Extraction sends the transcript and
+episode metadata to your chosen LLM backend.
 
 You are responsible for the terms of service and the copyright of every feed
-you add to your registry, and for what you do with the transcripts, datasets,
-and adapters that come out of the pipeline. Podcast transcripts are usually
+you use, including the examples, and for what you do with the transcripts,
+datasets and adapters that come out of the pipeline. Podcast transcripts are usually
 someone else's copyrighted work, and a publisher's terms may restrict
 automated access, redistribution, or use as training data. Check before you
 add a source.

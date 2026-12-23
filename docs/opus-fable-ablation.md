@@ -22,9 +22,13 @@ unseen problem. No adapters were trained for this comparison.
 
 ## What improved?
 
-We matched **1,326 episodes from seven shows** published April 1 through
-December 20, 2026. The counts include empty results. Both extractors
-produced at least one pair on 1,307 episodes.
+We matched **1,326 episodes** from [seven shows](../README.md#podcasts-in-the-study)
+published April 1 through December 20, 2026. The counts include empty
+results. Both extractors produced at least one pair on 1,307 episodes.
+
+The [example registry](../loracast/ingest/registry_default.toml) links to
+each show's RSS feed. The feeds can change, so they identify the sources
+without preserving the exact set of episodes we reviewed.
 
 | Measure | Opus 5.5 | Fable 5.2 |
 | --- | ---: | ---: |
