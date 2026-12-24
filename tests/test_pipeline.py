@@ -59,7 +59,7 @@ class ReparseTests(unittest.TestCase):
         conn.commit()
         return pipeline.transcript_dir / "planet-money" / f"{episode_id}.txt"
 
-    def test_reparse_rewrites_junk_and_parks_empty_pages(self) -> None:
+    def test_reparse_rewrites_junk_and_requeues_empty_pages(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             config = {"sources": [{"slug": "planet-money", "name": "Planet Money"}]}
             pipeline = PodcastPipeline(config=config, root_dir=Path(tmp) / "state")
@@ -85,13 +85,15 @@ class ReparseTests(unittest.TestCase):
             self.assertEqual(good_path.read_text(), clean + "\n")
             self.assertEqual(stats["emptied_ids"], ["ep-shell"])
             with connect(pipeline.db_path) as conn:
-                status, reason = conn.execute(
-                    "SELECT pull_status, skip_reason FROM episodes WHERE episode_id = 'ep-shell'"
+                status, reason, path = conn.execute(
+                    "SELECT pull_status, skip_reason, transcript_path "
+                    "FROM episodes WHERE episode_id = 'ep-shell'"
                 ).fetchone()
                 new_hash = conn.execute(
                     "SELECT content_hash FROM episode_transcripts WHERE episode_id = 'ep-good'"
                 ).fetchone()[0]
-            self.assertEqual(status, "no_transcript_found")
+            self.assertEqual(status, "discovered")
+            self.assertIsNone(path)
             self.assertIn("no transcript body", reason)
             self.assertEqual(new_hash, hashlib.sha1(clean.encode("utf-8")).hexdigest())
 

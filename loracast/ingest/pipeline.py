@@ -323,7 +323,7 @@ class PodcastPipeline:
         every fetch keeps its raw HTML under artifacts/, so the corpus can be
         cleaned offline with no request to the publisher. An episode whose
         saved page turns out to have no transcript body goes back to
-        `no_transcript_found`, so the next acquisition tries other sources.
+        `discovered`, so the next run fetches it again or transcribes it.
 
         Returns counts: episodes, rewritten, unchanged, emptied, missing_raw,
         plus the episode ids emptied.
@@ -364,9 +364,17 @@ class PodcastPipeline:
                         self._set_status(
                             conn,
                             row["episode_id"],
-                            "no_transcript_found",
+                            "discovered",
                             "reparse: saved page has no transcript body",
                         )
+                        # The stored text is page chrome. Unlink it from the
+                        # episode so acquisition does not accept it again.
+                        conn.execute(
+                            "UPDATE episodes SET transcript_path = NULL "
+                            "WHERE episode_id = ?",
+                            (row["episode_id"],),
+                        )
+                        conn.commit()
                     continue
                 new_hash = hashlib.sha1(text.encode("utf-8")).hexdigest()
                 if new_hash == row.get("content_hash"):

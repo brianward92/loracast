@@ -142,7 +142,7 @@ export the transcript manifest. `loracast ingest reparse` re-derives every
 official-site transcript from the raw page saved at fetch time using the
 current parser, without contacting the publisher; use it after a parser
 improvement. Pass `--dry-run` to see the counts first. An episode whose saved
-page turns out to have no transcript body returns to `no_transcript_found`.
+page turns out to have no transcript body returns to `discovered`.
 
 ### Adding your own shows
 
