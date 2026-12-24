@@ -16,6 +16,13 @@ def upsert_episode(conn: sqlite3.Connection, seed: EpisodeSeed) -> int:
     existing = conn.execute(
         "SELECT * FROM episodes WHERE episode_id = ?", (seed.episode_id,)
     ).fetchone()
+    if existing and existing["podcast_slug"] != seed.podcast_slug:
+        raise ValueError("episode ID belongs to a different show")
+    conn.execute("DELETE FROM feed_transcripts WHERE episode_id=?", (seed.episode_id,))
+    conn.executemany(
+        "INSERT INTO feed_transcripts (episode_id, url, mime, language) VALUES (?,?,?,?)",
+        [(seed.episode_id, *link) for link in seed.feed_transcripts],
+    )
     if existing:
         conn.execute(
             """
@@ -108,6 +115,7 @@ def store_canonical_transcript(
     artifact_path: str | None,
     audio_path: str | None,
     is_machine_generated: bool = False,
+    language: str = "en",
 ) -> None:
     content_hash = hashlib.sha1(transcript_text.encode("utf-8")).hexdigest()
     transcript_path = (
@@ -128,6 +136,7 @@ def store_canonical_transcript(
         "podcast_slug": episode["podcast_slug"],
         "title": episode["title"],
         "transcript_source_type": source_type,
+        "language": language,
         "transcript_source_url": source_url,
         "resolution_note": resolution_note,
         "artifact_path": artifact_path,
@@ -143,7 +152,7 @@ def store_canonical_transcript(
         INSERT INTO episode_transcripts (
             episode_id, transcript_path, transcript_source_type, transcript_source_url, acquisition_method,
             artifact_path, audio_path, is_machine_generated, language, confidence, content_hash, selected_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'en', ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(episode_id) DO UPDATE SET
             transcript_path = excluded.transcript_path,
             transcript_source_type = excluded.transcript_source_type,
@@ -166,6 +175,7 @@ def store_canonical_transcript(
             artifact_path,
             audio_path,
             int(is_machine_generated),
+            language,
             0.75 if is_machine_generated else 1.0,
             content_hash,
             utcnow(),

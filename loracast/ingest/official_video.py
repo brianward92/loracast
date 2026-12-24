@@ -5,9 +5,21 @@ import re
 import tempfile
 from difflib import SequenceMatcher
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 YTDLP_SOCKET_TIMEOUT_SECONDS = 20
 YTDLP_EXTRACTION_LIMIT = 5000
+
+
+class YouTubeRateLimited(RuntimeError):
+    """The service asked this run to stop sending caption requests."""
+
+
+def check_rate_limit(exc):
+    if getattr(exc, "code", None) == 429 or re.search(
+        r"\b429\b|too many requests", str(exc), re.IGNORECASE
+    ):
+        raise YouTubeRateLimited("YouTube rate limited this run (429)") from exc
 
 
 def list_official_youtube_entries(source: dict) -> list[dict]:
@@ -65,10 +77,18 @@ def find_official_youtube_caption(
     if candidate is None:
         return None
 
-    transcript_text = _download_caption_text(yt_dlp, candidate["webpage_url"])
+    try:
+        transcript_text = _download_caption_text(yt_dlp, candidate["webpage_url"])
+    except Exception as exc:
+        check_rate_limit(exc)
+        raise
     if not transcript_text:
         return None
 
+    if episode_duration_seconds and episode_duration_seconds >= 180:
+        wpm = len(transcript_text.split()) * 60 / episode_duration_seconds
+        if not 30 <= wpm <= 330:
+            return None
     return {
         "source_url": candidate["webpage_url"],
         "source_type": "youtube_caption",
@@ -119,6 +139,15 @@ def _find_best_video_match(
             continue
         if not _matches_official_source(entry, expected_handle, playlist_url):
             continue
+        # Exclude clips and compilations even when their titles are identical.
+        if (
+            episode_duration_seconds
+            and episode_duration_seconds >= 180
+            and entry.get("duration")
+        ):
+            ratio = float(entry["duration"]) / episode_duration_seconds
+            if not 0.65 <= ratio <= 1.45:
+                continue
         score = title_similarity(episode_title, title)
         # Duration is a strong fingerprint that survives title rewrites.
         # When the RSS duration matches the video duration within tolerance,
@@ -155,7 +184,8 @@ def _extract_playlist_entries(yt_dlp, playlist_url: str) -> list[dict]:
     try:
         with yt_dlp.YoutubeDL(options) as ydl:
             info = ydl.extract_info(playlist_url, download=False)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:
+        check_rate_limit(exc)
         return []
     entries = list(info.get("entries") or [])
     # Tag with provenance: by construction these are all from the requested
@@ -183,7 +213,8 @@ def _search_channel_entries(
                 f"ytsearch5:{channel_handle} {episode_title}", download=False
             )
         return list(info.get("entries") or [])
-    except Exception:  # noqa: BLE001
+    except Exception as exc:
+        check_rate_limit(exc)
         # Network failures or YT API issues; return empty list so strategy
         # can fall back to other approaches. This should not surface as a
         # strategy error.
@@ -211,7 +242,8 @@ def _extract_channel_entries(yt_dlp, channel_handle: str) -> list[dict]:
         try:
             with yt_dlp.YoutubeDL(options) as ydl:
                 info = ydl.extract_info(candidate_url, download=False)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:
+            check_rate_limit(exc)
             continue
         for entry in info.get("entries") or []:
             # Tag with provenance: these came from the channel's own /videos
@@ -239,8 +271,8 @@ def _matches_official_source(
     if entry.get("_official_source"):
         return True
     if playlist_url:
-        playlist_id = playlist_url.split("list=")[-1]
-        if entry.get("playlist_id") == playlist_id:
+        playlist_id = parse_qs(urlsplit(playlist_url).query).get("list", [None])[0]
+        if playlist_id and entry.get("playlist_id") == playlist_id:
             return True
     if expected_handle:
         haystacks = [
@@ -257,13 +289,18 @@ def _matches_official_source(
         for value in haystacks:
             if not value:
                 continue
-            normalized = normalize_text(value)
-            if expected_handle in normalized:
-                return True
-            if expected_compact and expected_compact in normalized.replace(" ", ""):
+            if "://" in value:
+                parsed = urlsplit(value)
+                if parsed.hostname not in {"youtube.com", "www.youtube.com"}:
+                    continue
+                value = parsed.path.strip("/").split("/")[0]
+            if (
+                expected_compact
+                and normalize_text(value).replace(" ", "") == expected_compact
+            ):
                 return True
         return False
-    return playlist_url is not None
+    return False
 
 
 def _download_caption_text(yt_dlp, video_url: str) -> str | None:

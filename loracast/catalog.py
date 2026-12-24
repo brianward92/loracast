@@ -41,7 +41,7 @@ try:
 except ImportError:
     fcntl = None
 
-from .extract.backends import ExtractorBackend
+from .extract.backends import ExtractorBackend, model_effort
 from .extract.run import default_run_id, extract_one, load_spec, utc_now
 
 SCHEMA = """
@@ -82,7 +82,10 @@ CREATE TABLE extractions (
     pair_count INTEGER NOT NULL,
     started_at TEXT,
     written_at TEXT,
-    path TEXT NOT NULL UNIQUE
+    path TEXT NOT NULL UNIQUE,
+    resolved_models TEXT NOT NULL,
+    transcript_sha256 TEXT NOT NULL,
+    transcript_status TEXT NOT NULL
 );
 CREATE INDEX idx_extractions_episode ON extractions (episode_id);
 CREATE INDEX idx_extractions_config ON extractions (config_id, role);
@@ -199,6 +202,33 @@ def sync(podcasts: Path, state_db: Path) -> dict:
             return _rebuild(podcasts, state_db, Path(work) / "catalog.sqlite3")
 
 
+def _transcript_status(
+    recorded_hash: str,
+    transcript: str | None,
+    upgraded_at: str | None,
+    written_at: str,
+    hashes: dict[str, str],
+) -> str:
+    """Distinguish proven input differences from evidence based on old timestamps."""
+    if not transcript:
+        return "missing"
+    if not recorded_hash:
+        if upgraded_at:
+            try:
+                if datetime.fromisoformat(upgraded_at) > datetime.fromisoformat(written_at):
+                    return "later_upgrade"
+            except (ValueError, TypeError):
+                pass
+        return "unrecorded"
+    if transcript not in hashes:
+        try:
+            text = Path(transcript).read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return "missing"
+        hashes[transcript] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return "same" if hashes[transcript] == recorded_hash else "changed"
+
+
 def _rebuild(podcasts: Path, state_db: Path, tmp: Path) -> dict:
     target = catalog_path(podcasts)
     previous_meta: dict[str, str] = {}
@@ -215,12 +245,18 @@ def _rebuild(podcasts: Path, state_db: Path, tmp: Path) -> dict:
     state.row_factory = sqlite3.Row
     episodes = list(
         state.execute(
-            "SELECT episode_id, podcast_slug, title, published_at, duration_seconds, "
+            "SELECT episode_id, podcast_slug, title, published_at, duration_seconds, transcript_path, "
             "pull_status = 'transcript_ready' AND transcript_path IS NOT NULL AS ready "
             "FROM episodes ORDER BY podcast_slug, published_at, episode_id"
         )
     )
+    upgrades = dict(state.execute(
+        "SELECT episode_id, MAX(COALESCE(finished_at, created_at)) FROM transcript_attempts "
+        "WHERE outcome='upgraded' GROUP BY episode_id"
+    ))
     state.close()
+    paths = {row["episode_id"]: row["transcript_path"] for row in episodes}
+    hashes: dict[str, str] = {}
     seq: dict[str, int] = {}
     for row in episodes:
         seq[row["podcast_slug"]] = seq.get(row["podcast_slug"], 0) + 1
@@ -238,7 +274,6 @@ def _rebuild(podcasts: Path, state_db: Path, tmp: Path) -> dict:
                 int(bool(row["ready"])),
             ),
         )
-    known = {row["episode_id"] for row in episodes}
 
     configs: dict[tuple, int] = {}
     runs: dict[str, list] = {}
@@ -251,7 +286,7 @@ def _rebuild(podcasts: Path, state_db: Path, tmp: Path) -> dict:
             continue
         episode_id = path.name.split(".")[0]
         podcast = path.parent.name
-        if episode_id not in known:
+        if episode_id not in paths:
             stats["unknown_episodes"] += 1
         key = config_key(source)
         if key not in configs:
@@ -262,6 +297,10 @@ def _rebuild(podcasts: Path, state_db: Path, tmp: Path) -> dict:
             )
             configs[key] = cur.lastrowid
         written = source.get("written_at") or _mtime(path)
+        digest = source.get("transcript_sha256") or ""
+        status_of_input = _transcript_status(
+            digest, paths.get(episode_id), upgrades.get(episode_id), written, hashes
+        )
         started = source.get("started_at")
         run_id = source.get("run_id")
         recorded = 1
@@ -273,8 +312,9 @@ def _rebuild(podcasts: Path, state_db: Path, tmp: Path) -> dict:
         span[1] = max(span[1], written)
         cur = conn.execute(
             "INSERT INTO extractions (episode_id, podcast_slug, config_id, run_id, role, "
-            "status, pair_count, started_at, written_at, path) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "status, pair_count, started_at, written_at, path, resolved_models, "
+            "transcript_sha256, transcript_status) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 episode_id,
                 podcast,
@@ -286,6 +326,9 @@ def _rebuild(podcasts: Path, state_db: Path, tmp: Path) -> dict:
                 started,
                 written,
                 str(path.relative_to(podcasts)),
+                json.dumps(source.get("resolved_models") or []),
+                digest,
+                status_of_input,
             ),
         )
         conn.executemany(
@@ -319,7 +362,7 @@ def _connect(podcasts: Path) -> sqlite3.Connection:
 def target_key(model: str, backend: str, effort: str | None) -> tuple:
     base, context = split_model(model)
     prompt = hashlib.sha256(load_spec().encode("utf-8")).hexdigest()
-    return (base, context, backend, effort or "", prompt)
+    return (base, context, backend, model_effort(base, effort) or "", prompt)
 
 
 def backlog_cells(conn: sqlite3.Connection, replace_model: str) -> list[sqlite3.Row]:
@@ -732,6 +775,21 @@ def report(
             f"{totals['covered']} have a production extraction; {totals['missing']} ready "
             f"episodes have none. Episodes with more than one production file: {totals['doubled']}.",
             ""]
+    if any(row["name"] == "transcript_status" for row in conn.execute("PRAGMA table_info(extractions)")):
+        counts = dict(conn.execute(
+            "SELECT transcript_status, COUNT(*) FROM extractions WHERE role='prod' "
+            "GROUP BY transcript_status"
+        ))
+        out += [
+            "## Transcript provenance", "",
+            f"Input hashes match the current transcript for {counts.get('same', 0)} production results. "
+            f"{counts.get('changed', 0)} have a different hash and {counts.get('missing', 0)} have no readable input.",
+            "",
+            f"Among older results without an input hash, {counts.get('later_upgrade', 0)} predate "
+            f"a recorded transcript upgrade. {counts.get('unrecorded', 0)} have no recorded "
+            "upgrade after extraction. Neither count proves what text the model saw.",
+            "",
+        ]
     since = clean_from(conn, target)
     good = conn.execute(
         f"SELECT COUNT(*) FROM episodes e WHERE transcript_ready = 1 AND {GOOD_SQL}",

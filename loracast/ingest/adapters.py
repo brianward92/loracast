@@ -21,6 +21,8 @@ class EpisodeSeed:
     audio_url: str | None
     guid: str | None
     duration_seconds: int | None = None
+    feed_transcripts: tuple[tuple[str, str, str], ...] = ()
+    description: str = ""  # Only used in memory when comparing source entries.
 
 
 _ITUNES_NS = "{http://www.itunes.com/dtds/podcast-1.0.dtd}"
@@ -56,6 +58,8 @@ class RSSHTMLAdapter:
     name = "rss_html"
 
     def discover(self, source: dict, feed_xml: str) -> list[EpisodeSeed]:
+        from .syndicated import links_from_item
+
         root = ElementTree.fromstring(feed_xml)
         channel = root.find("channel")
         if channel is None:
@@ -86,6 +90,8 @@ class RSSHTMLAdapter:
                     audio_url=audio_url,
                     guid=guid,
                     duration_seconds=duration_seconds,
+                    feed_transcripts=links_from_item(item),
+                    description=(item.findtext("description") or "")[:8192],
                 )
             )
         return episodes

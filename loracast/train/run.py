@@ -31,8 +31,9 @@ def run_train(
     max_seq_length: int = 2048,
     seed: int = 42,
     extra_args: list[str] | None = None,
+    episode_groups: Path | None = None,
 ) -> int:
-    counts = build(examples_dir, data_dir, seed=seed)
+    counts = build(examples_dir, data_dir, seed=seed, episode_groups=episode_groups)
     print(f"dataset: {counts}", file=sys.stderr)
     if not counts["train"]:
         print("no training examples; run `loracast extract` first", file=sys.stderr)

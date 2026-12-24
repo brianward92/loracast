@@ -1,7 +1,7 @@
 """Build the canonical train/valid/test dataset from extracted Q&A files.
 
-Split assignment is a deterministic hash of (seed, example_id), so re-running
-over a grown corpus never moves an existing example between splits.
+Split by example ID by default. An optional frozen map keeps episodes and
+their detected reruns together across different extraction versions.
 """
 
 from __future__ import annotations
@@ -43,6 +43,7 @@ def build_podcast_examples(
     seed: int,
     train_ratio: float,
     valid_ratio: float,
+    episode_groups: dict[str, str] | None = None,
 ) -> Counter:
     counts: Counter = Counter()
     if not examples_dir.exists():
@@ -52,7 +53,13 @@ def build_podcast_examples(
         episode_id = jsonl_path.stem
         for idx, row in enumerate(load_jsonl(jsonl_path)):
             example_id = f"podcast:{podcast_slug}:{episode_id}:{idx}"
-            split = assign_split(example_id, seed, train_ratio, valid_ratio)
+            key = example_id
+            if episode_groups is not None:
+                episode = f"podcast:{podcast_slug}:{episode_id}"
+                if episode not in episode_groups:
+                    raise ValueError("Episode absent from the frozen groups. Review the input snapshot.")
+                key = episode_groups[episode]
+            split = assign_split(key, seed, train_ratio, valid_ratio)
             target[split].append(
                 {
                     "messages": row["messages"],
@@ -143,6 +150,7 @@ def write_manifest(
     data: dict[str, list[dict]],
     sample_size: int = 0,
     sample_key: str | None = None,
+    group_digest: str | None = None,
 ) -> None:
     by_source: dict[str, dict[str, int]] = defaultdict(dict)
     totals: dict[str, int] = {}
@@ -167,6 +175,10 @@ def write_manifest(
         },
         "counts": {"by_split": totals, "by_source": by_source},
     }
+    if group_digest:
+        manifest["split_policy"].update(
+            strategy="sha256(seed, episode_group)", groups_sha256=group_digest
+        )
     with (output_dir / "build_manifest.json").open("w", encoding="utf-8") as handle:
         json.dump(manifest, handle, indent=2, sort_keys=True)
         handle.write("\n")
@@ -182,16 +194,28 @@ def build(
     test_ratio: float = 0.1,
     sample_size: int = 0,
     sample_key: str | None = None,
+    episode_groups: Path | None = None,
 ) -> dict[str, int]:
     if round(train_ratio + valid_ratio + test_ratio, 6) != 1.0:
         raise ValueError("split ratios must sum to 1.0")
     data: dict[str, list[dict]] = {split: [] for split in SPLITS}
+    groups = digest = None
+    if episode_groups is not None:
+        raw = episode_groups.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        spec = json.loads(raw)
+        groups = spec.get("episodes")
+        if spec.get("version") != 1 or not isinstance(groups, dict) or not groups:
+            raise ValueError("Invalid episode group file")
+        if any(not isinstance(group,str) or groups.get(group) != group for group in groups.values()):
+            raise ValueError("Episode group representative missing or inconsistent")
     build_podcast_examples(
         examples_dir,
         data,
         seed=seed,
         train_ratio=train_ratio,
         valid_ratio=valid_ratio,
+        episode_groups=groups,
     )
     if sample_size > 0:
         data = downsample(
@@ -213,5 +237,6 @@ def build(
         data=data,
         sample_size=sample_size,
         sample_key=sample_key,
+        group_digest=digest,
     )
     return {split: len(rows) for split, rows in data.items()}

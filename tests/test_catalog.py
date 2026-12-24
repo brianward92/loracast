@@ -72,6 +72,33 @@ class CatalogTests(unittest.TestCase):
         with sqlite3.connect(catalog.catalog_path(self.podcasts)) as conn:
             return conn.execute(sql, params).fetchall()
 
+    def test_catalog_distinguishes_input_hashes_and_later_upgrades(self) -> None:
+        import hashlib
+
+        path = self.podcasts / "training_examples/pod-a/a1.jsonl"
+        output = json.loads(path.read_text())
+        original = (self.podcasts / "a1.txt").read_bytes()
+        output["source"].update(
+            transcript_sha256=hashlib.sha256(original).hexdigest(),
+            resolved_models=["new-model"],
+        )
+        path.write_text(json.dumps(output) + "\n")
+        with connect(self.state_db) as db:
+            db.execute(
+                "INSERT INTO transcript_attempts(episode_id,attempt_type,outcome,created_at) "
+                "VALUES('a2','official_site','upgraded','2099-01-01T00:00:00+00:00')"
+            )
+        query = "SELECT episode_id,transcript_status FROM extractions WHERE role='prod'"
+        catalog.sync(self.podcasts,self.state_db)
+        self.assertEqual(dict(self._query(query)),{"a1":"same","a2":"later_upgrade","b1":"unrecorded"})
+        (self.podcasts / "a1.txt").write_text("Different text.\n")
+        catalog.sync(self.podcasts,self.state_db)
+        self.assertEqual(dict(self._query(query))["a1"],"changed")
+        report = catalog.report(self.podcasts, ("new-model", "", "cli", "high", "x"), None, None)
+        self.assertIn("1 have a different hash",report)
+        self.assertIn("1 predate a recorded transcript upgrade",report)
+        self.assertEqual(json.loads(path.read_text()),output)
+
     def test_sync_indexes_roles_configs_and_sequence(self) -> None:
         stats = catalog.sync(self.podcasts, self.state_db)
         self.assertEqual(stats["files"], 4)

@@ -171,24 +171,31 @@ runs in a separate final stage. Use `--skip-asr` to disable it.
 `loracast extract` sends each transcript to an LLM. Two backends are
 available.
 
-**`cli` (the default).** LoRACast runs the `claude` binary — Claude Code — as
-a subprocess. This backend needs Claude Code installed, on your `PATH`, and
+**`cli` (the default).** LoRACast passes episode text to Claude Code over standard input with
+tools and session persistence disabled. This backend needs Claude Code installed, on your `PATH`, and
 already signed in. It draws on a paid Claude subscription, and a large
 extraction run can consume a meaningful part of that quota. Extraction fails
 straight away with `claude CLI not found on PATH` if the binary is missing.
-Default model: `sonnet`.
+Production defaults to `claude-opus-5-6` with `xhigh` effort.
+New CLI outputs include the resolved model and the transcript hash.
+Use `loracast extract --study-only` to restrict a comparison model to the
+packaged study feeds. Without it, local additions are included too.
 
 **`api`.** LoRACast calls the Anthropic API directly. This backend needs
 `pip install 'loracast[api]'` and an `ANTHROPIC_API_KEY` in the environment.
-It is billed per token against that API key. Default model:
-`claude-opus-5`.
+It is billed per token against that API key. It also defaults to
+`claude-opus-5-6` with `xhigh` effort and requires an SDK that supports
+[output configuration](https://platform.claude.com/docs/en/build-with-claude/effort).
 
 ```sh
 loracast extract --backend api --limit 20
 ```
 
+To use your own extraction prompt, save it as `$LORACAST_DATA/prompt.md`.
+Without that file LoRACast uses the [packaged prompt](loracast/extract/prompt.md).
+
 `--model` overrides the model for either backend. `--effort` sets the
-reasoning effort and applies to the `cli` backend only. `--parallel`
+reasoning effort for either backend. `--parallel`
 (default 4) and `--timeout` (default 600 seconds) control concurrency and the
 per-episode time budget.
 
@@ -220,6 +227,10 @@ episodes are dispatched.
 publish-order number and year), per configuration (model, context size,
 backend, effort, prompt hash), per run (start and end times), per extraction,
 and per Q&A pair. Sync rebuilds the index from JSONL files and empty markers.
+The report groups production results by `transcript_status`. A stored
+hash identifies the same input or a changed input. For older files,
+`later_upgrade` indicates a recorded source upgrade after extraction.
+The report leaves all existing answers in place.
 It indexes three persistent trees and a staging area.
 
 | Directory | Role |
@@ -281,6 +292,31 @@ smaller machine use `--model` to pick a lighter base model, for example a
 Other flags: `--config` (LoRA config YAML override), `--adapter-dir`,
 `--max-seq-length` (default 2048), and `--seed` (default 42). Unrecognized
 arguments pass straight through to mlx-lm.
+
+### Keep related episodes together
+
+The original builder assigns each pair independently. For an evaluation
+on unseen episodes, freeze the completed input snapshot and save its
+episode groups outside the checkout. Run the grouping step once and
+reuse that file and the same seed across model comparisons.
+
+```sh
+python -m loracast.train.group_episodes --out "$HOME/.loracast/groups.json"
+loracast train --episode-groups "$HOME/.loracast/groups.json" --seed 42
+```
+
+The first command reads local transcripts and production Q&A without
+running a model. It groups copies of a transcript, matching questions
+after case and whitespace normalization, and recordings with substantial
+overlap in sampled ten-word passages. This last check is a heuristic.
+Review matches before using the groups in a study. It can miss re-edited
+episodes and can link two episodes that quote a long segment.
+
+The training command keeps the pairs from a group in one split, preserves
+their example IDs and records the group file digest in the build manifest.
+It stops on a new episode missing from the frozen groups. Raw extraction
+files stay intact. Grouping controls overlap between splits. Repeated
+pairs can still affect the weight of an example within a split.
 
 ## Scheduling
 

@@ -83,9 +83,29 @@ class ParsePairsTests(unittest.TestCase):
         self.assertEqual(run.parse_pairs('{"messages": [null, null}}'), [])
         self.assertEqual(run.parse_pairs('{"messages": [1, 2, 3}}'), [])
 
+    def test_repeated_questions_do_not_use_up_the_limit(self) -> None:
+        first = _pair_line("Why this?", "First answer.")
+        repeated = _pair_line("  WHY   this?  ", "Second answer.")
+        lines = [first] + [repeated] * run.MAX_PAIRS_PER_EPISODE + [_pair_line()]
+        self.assertEqual(
+            run.parse_pairs("\n".join(lines)),
+            [json.loads(first), json.loads(_pair_line())],
+        )
+
     def test_caps_pairs_per_episode(self) -> None:
         text = "\n".join(_pair_line(f"Why {i}?") for i in range(20))
         self.assertEqual(len(run.parse_pairs(text)), run.MAX_PAIRS_PER_EPISODE)
+
+
+class PromptTests(unittest.TestCase):
+    def test_local_prompt_replaces_the_packaged_one(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict("os.environ", {"LORACAST_DATA": tmp}),
+        ):
+            self.assertIn("Extraction Spec", run.load_spec())
+            (Path(tmp) / "prompt.md").write_text("Local prompt")
+            self.assertEqual(run.load_spec(), "Local prompt")
 
 
 class ExtractRunTests(unittest.TestCase):
@@ -117,7 +137,7 @@ class ExtractRunTests(unittest.TestCase):
             self.assertEqual(stats["ok"], 1)
             self.assertEqual(stats["pairs"], 1)
             # Spec and transcript both reach the model.
-            self.assertIn("Q&A Extraction Spec", backend.prompts[0])
+            self.assertIn(run.load_spec(), backend.prompts[0])
             self.assertIn("substantive discussion", backend.prompts[0])
 
             record = json.loads(
@@ -140,6 +160,18 @@ class ExtractRunTests(unittest.TestCase):
             self.assertEqual(stats["episodes"], 0)
             self.assertEqual(backend.prompts, [])
 
+    def test_invalid_pair_can_retry_without_an_empty_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = self._seed_episode(root)
+            out_root = root / "out"
+            reply = '{"messages":[{"role":"user","content":"Why?"},"assistant":{"role":"assistant","content":""}}]}'
+            stats = run.run_extract(FakeBackend(reply), db_path, out_root, parallel=1)
+            self.assertEqual((stats["failed"], stats["empty"]), (1, 0))
+            self.assertFalse(run.empty_marker_for(out_root, "test-pod", "ep1").exists())
+            stats = run.run_extract(FakeBackend(_pair_line()), db_path, out_root, parallel=1)
+            self.assertEqual((stats["ok"], stats["pairs"]), (1, 1))
+
     def test_empty_response_writes_marker_not_jsonl(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -155,6 +187,25 @@ class ExtractRunTests(unittest.TestCase):
             self.assertEqual(record["response_head"], reply)
             self.assertEqual(record["model"], "fake-model")
             self.assertIn("run_id", record)
+
+    def test_policy_refusal_is_recorded_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = self._seed_episode(root)
+            out_root = root / "out"
+            backend = FakeBackend("")
+            marker = run.empty_marker_for(out_root, "test-pod", "ep1")
+            for error, counts in (
+                ("claude exited 1: usage limit", (1, 0)),
+                ("declined, see https://www.anthropic.com/legal/aup", (0, 1)),
+            ):
+                with patch.object(backend, "complete", side_effect=RuntimeError(error)):
+                    stats = run.run_extract(backend, db_path, out_root, parallel=1)
+                self.assertEqual((stats["failed"], stats["empty"]), counts)
+                self.assertEqual(marker.exists(), counts == (0, 1))
+            self.assertIn("legal/aup", json.loads(marker.read_text())["response_head"])
+            stats = run.run_extract(backend, db_path, out_root, parallel=1)
+            self.assertEqual(stats["episodes"], 0)
 
     def test_marked_empty_episode_is_skipped_until_retry(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -207,8 +258,79 @@ class BackendTests(unittest.TestCase):
             out = backend.complete("prompt text", timeout_s=5)
         self.assertEqual(out, _pair_line())
         cmd = run_mock.call_args.args[0]
-        self.assertEqual(cmd[:3], ["/usr/bin/claude", "-p", "prompt text"])
+        self.assertEqual(cmd[:2], ["/usr/bin/claude", "-p"])
+        self.assertNotIn("prompt text", cmd)
+        self.assertEqual(run_mock.call_args.kwargs["input"], "prompt text")
+        self.assertEqual(cmd[cmd.index("--tools") + 1], "")
+        self.assertIn("--no-session-persistence", cmd)
         self.assertIn("sonnet", cmd)
+
+    @patch("loracast.extract.backends.shutil.which", return_value="/bin/claude")
+    def test_default_and_explicit_cli_configurations(self, _which) -> None:
+        default = ClaudeCLIBackend()
+        self.assertEqual((default.model, default.effort), ("claude-opus-5-6", "xhigh"))
+        other = ClaudeCLIBackend(model="claude-fable-5-2", effort="high")
+        self.assertEqual(other.effort, "high")
+        self.assertIsNone(ClaudeCLIBackend(model="sonnet").effort)
+
+    @patch("loracast.extract.backends.shutil.which", return_value="/bin/claude")
+    def test_no_silent_production_model_fallback(self, _which) -> None:
+        for names in ((), ("claude-opus-5-5",), ("claude-opus-5-6", "claude-opus-5-5")):
+            with self.subTest(names=names):
+                envelope = {"result": "ok", "modelUsage": {m: {} for m in names}}
+                completed = unittest.mock.Mock(returncode=0, stdout=json.dumps(envelope))
+                with patch(
+                    "loracast.extract.backends.subprocess.run", return_value=completed
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "Expected claude-opus-5-6"):
+                        ClaudeCLIBackend().complete("example", timeout_s=2)
+
+    @patch("loracast.extract.backends.shutil.which", return_value="/bin/claude")
+    def test_production_model_accepts_context_suffix(self, _which) -> None:
+        usage = {"claude-opus-5-6[1m]": {}, "claude-opus-5-6": {}}
+        envelope = {"result": "ok", "modelUsage": usage}
+        completed = unittest.mock.Mock(returncode=0, stdout=json.dumps(envelope))
+        with patch("loracast.extract.backends.subprocess.run", return_value=completed):
+            self.assertEqual(ClaudeCLIBackend().complete("example", timeout_s=2), "ok")
+
+    @patch("loracast.extract.backends.shutil.which", return_value="/bin/claude")
+    def test_interrupted_reply_keeps_completed_pairs(self, _which) -> None:
+        def message(text):
+            block = {"type": "text", "text": text}
+            return {"type": "assistant", "message": {"content": [block]}}
+
+        note = "The reply stopped early. Discard the last line."
+        events = [
+            {"type": "system"},
+            message(_pair_line() + "\n" + _pair_line("Why Z?")[:40]),
+            message(note),
+            {"type": "result", "result": note, "modelUsage": {"claude-opus-5-6": {}}},
+        ]
+        stream = "\n".join(json.dumps(e) for e in events)
+        completed = unittest.mock.Mock(returncode=0, stdout=stream)
+        with patch("loracast.extract.backends.subprocess.run", return_value=completed):
+            reply = ClaudeCLIBackend().complete("example", timeout_s=2)
+        self.assertEqual(run.parse_pairs(reply), [json.loads(_pair_line())])
+        completed.stdout = "\n".join(json.dumps(e) for e in events[:-1])
+        with (
+            patch("loracast.extract.backends.subprocess.run", return_value=completed),
+            self.assertRaisesRegex(RuntimeError, "before its result"),
+        ):
+            ClaudeCLIBackend().complete("example", timeout_s=2)
+
+    @patch("loracast.extract.backends.shutil.which", return_value="/bin/claude")
+    def test_usage_limit_is_still_reported(self, _which) -> None:
+        events = (
+            {"type": "system"},
+            {"type": "result", "is_error": True, "result": "You've hit your weekly limit"},
+        )
+        stream = "\n".join(json.dumps(e) for e in events)
+        completed = unittest.mock.Mock(returncode=1, stdout=stream, stderr="")
+        with (
+            patch("loracast.extract.backends.subprocess.run", return_value=completed),
+            self.assertRaisesRegex(RuntimeError, "weekly limit"),
+        ):
+            ClaudeCLIBackend().complete("example", timeout_s=2)
 
     def test_get_backend_rejects_unknown(self) -> None:
         with self.assertRaises(ValueError):

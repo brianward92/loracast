@@ -15,7 +15,7 @@ except ImportError:  # Windows has no fcntl module
     fcntl = None
 
 from . import fetch, strategies
-from .adapters import get_adapter
+from .adapters import EpisodeSeed, get_adapter
 from .db import connect, connect_readonly
 from .fetch import (
     PER_EPISODE_ACQUIRE_SECONDS,
@@ -26,6 +26,7 @@ from .fetch import (
     utcnow,
 )
 from .normalize import has_transcript_body, html_to_transcript_text
+from .selection import select_episodes
 from .store import record_attempt, store_canonical_transcript, upsert_episode
 
 # How far back to keep re-checking for an official transcript to replace a
@@ -47,6 +48,7 @@ class PodcastPipeline:
         self.artifact_dir = root_dir / "artifacts"
         self.db_path = root_dir / "state.sqlite3"
         self.youtube_entries_cache: dict[str, list[dict]] = {}
+        self.youtube_rate_limited = False
         self.apple_episode_index_cache: dict[str, list[dict]] = {}
         self.asr_model_cache: dict[str, object] = {}
 
@@ -57,15 +59,25 @@ class PodcastPipeline:
     ) -> dict:
         stats = {"sources": {}, "discovered": 0, "errors": []}
         allowed_sources = set(source_slugs or [])
+        sources = {s["slug"]: s for s in self.config["sources"]}
+        cache: dict[str, list[EpisodeSeed]] = {}
+
+        def load_feed(slug: str) -> list[EpisodeSeed]:
+            if slug not in cache:
+                spec = sources[slug]
+                adapter = get_adapter(spec["adapter"])
+                cache[slug] = adapter.discover(spec, self.fetch_text(spec["feed_url"]))
+            return cache[slug]
+
         with self._writer_lock("discover"), self._connection() as conn:
             for source in self.config["sources"]:
                 if allowed_sources and source["slug"] not in allowed_sources:
                     continue
                 try:
                     log(f"discover start source={source['slug']}")
-                    adapter = get_adapter(source["adapter"])
-                    feed_xml = self.fetch_text(source["feed_url"])
-                    seeds = adapter.discover(source, feed_xml)
+                    entries = load_feed(source["slug"])
+                    seeds = select_episodes(source, entries, load_feed)
+                    excluded = len(entries) - len(seeds)
                     if limit_per_source is not None:
                         seeds = seeds[:limit_per_source]
                     count = 0
@@ -73,6 +85,7 @@ class PodcastPipeline:
                         count += upsert_episode(conn, seed)
                     stats["sources"][source["slug"]] = {
                         "episodes_seen": len(seeds),
+                        "episodes_excluded": excluded,
                         "episodes_added": count,
                     }
                     stats["discovered"] += count
@@ -82,6 +95,7 @@ class PodcastPipeline:
                         f"episodes_seen={len(seeds)} episodes_added={count}"
                     )
                 except Exception as exc:  # noqa: BLE001
+                    conn.rollback()
                     stats["sources"][source["slug"]] = {
                         "episodes_seen": 0,
                         "episodes_added": 0,
@@ -324,7 +338,7 @@ class PodcastPipeline:
         }
         sql = (
             "SELECT e.episode_id, e.podcast_slug, e.title, e.transcript_source_url, "
-            "e.transcript_resolution_note, t.artifact_path, t.audio_path, "
+            "e.transcript_resolution_note, t.artifact_path, t.audio_path, t.language, "
             "t.content_hash FROM episodes e JOIN episode_transcripts t "
             "USING (episode_id) WHERE e.transcript_source_type = 'official_site' "
             "AND e.pull_status = 'transcript_ready' "
@@ -373,6 +387,7 @@ class PodcastPipeline:
                     + (row.get("transcript_resolution_note") or "official_site"),
                     artifact_path=raw,
                     audio_path=row.get("audio_path"),
+                    language=row["language"],
                     is_machine_generated=False,
                 )
             conn.commit()
@@ -615,6 +630,7 @@ class PodcastPipeline:
                 resolution_note=result.get("resolution_note", strategy),
                 artifact_path=result.get("artifact_path"),
                 audio_path=episode.get("audio_path"),
+                language=result.get("language") or "en",
                 is_machine_generated=False,
             )
             record_attempt(
@@ -651,6 +667,7 @@ class PodcastPipeline:
             resolution_note=result.get("resolution_note", strategy),
             artifact_path=result.get("artifact_path"),
             audio_path=result.get("audio_path"),
+            language=result.get("language") or "en",
             is_machine_generated=result.get("is_machine_generated", False),
         )
         record_attempt(
@@ -700,9 +717,16 @@ class PodcastPipeline:
         if not audio_path.exists():
             log(
                 f"audio download start source={episode['podcast_slug']} "
-                f"episode_id={episode['episode_id']} url={audio_url}"
+                f"episode_id={episode['episode_id']}"
             )
-            audio_path.write_bytes(self.fetch_bytes(audio_url))
+            blob = self.fetch_bytes(audio_url)
+            if not blob:
+                raise ValueError("empty audio response")
+            tmp = audio_path.with_suffix(audio_path.suffix + ".part")
+            tmp.write_bytes(blob)
+            tmp.replace(audio_path)
+        with audio_path.open("rb") as stream:
+            audio_hash = hashlib.file_digest(stream, "sha256").hexdigest()
         conn.execute(
             "UPDATE episodes SET audio_path = ? WHERE episode_id = ?",
             (str(audio_path), episode["episode_id"]),
@@ -714,6 +738,7 @@ class PodcastPipeline:
             source_url=audio_url,
             outcome="success",
             note="audio archived",
+            content_hash=audio_hash,
             audio_path=str(audio_path),
         )
         return str(audio_path)

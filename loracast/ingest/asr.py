@@ -106,6 +106,7 @@ def transcribe_audio(
         return {
             "content": transcript_text,
             "source_type": "asr_faster_whisper",
+            "language": language,
             "resolution_note": f"faster_whisper model={model or DEFAULT_FASTER_WHISPER_MODEL} chunks={len(chunk_paths)}",
             "is_machine_generated": True,
         }

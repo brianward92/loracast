@@ -20,13 +20,19 @@ import time
 from importlib import resources
 from pathlib import Path
 
+from ..paths import data_root
 from .backends import ExtractorBackend
 
 DEFAULT_TIMEOUT_SECONDS = 600
 MAX_PAIRS_PER_EPISODE = 10
+USAGE_POLICY = "anthropic.com/legal/aup"  # cited when a request is declined
 
 
 def load_spec() -> str:
+    """Return $LORACAST_DATA/prompt.md when it exists, else the packaged prompt."""
+    local = data_root() / "prompt.md"
+    if local.is_file():
+        return local.read_text(encoding="utf-8")
     return (resources.files("loracast.extract") / "prompt.md").read_text()
 
 
@@ -46,6 +52,7 @@ def iter_pending(
     limit: int | None,
     retry_empty: bool = False,
     since: str | None = None,
+    study_only: bool = False,
 ) -> list[dict]:
     """Ready episodes with no output file and no empty marker, newest first.
 
@@ -68,11 +75,22 @@ def iter_pending(
     if source:
         sql += "AND podcast_slug = ? "
         params.append(source)
+    if study_only:
+        from ..ingest.registry import study_slugs
+
+        allowed = study_slugs()
+        if not allowed:
+            raise ValueError("No packaged study slugs")
+        sql += "AND podcast_slug IN (" + ",".join("?" for _ in allowed) + ") "
+        params.extend(allowed)
     if since:
         sql += "AND published_at >= ? "
         params.append(since)
     sql += "ORDER BY published_at DESC, podcast_slug, episode_id"
-    rows = list(conn.execute(sql, params))
+    try:
+        rows = list(conn.execute(sql, params))
+    finally:
+        conn.close()
 
     pending: list[dict] = []
     for row in rows:
@@ -114,9 +132,11 @@ def parse_pairs(text: str) -> list[dict]:
     """Parse and validate JSONL pairs from a model response.
 
     Tolerates surrounding prose and code fences; keeps only lines that parse
-    as a valid two-turn messages object.
+    as a valid two-turn messages object. Keep the first valid answer to
+    each question, ignoring case and spacing as in the history audit.
     """
     pairs: list[dict] = []
+    seen: set[str] = set()
     for line in text.splitlines():
         line = line.strip()
         if not line.startswith("{"):
@@ -145,8 +165,14 @@ def parse_pairs(text: str) -> list[dict]:
             and messages[0]["content"].strip()
             and messages[1]["content"].strip()
         ):
+            question = " ".join(messages[0]["content"].casefold().split())
+            if question in seen:
+                continue
+            seen.add(question)
             pairs.append({"messages": messages})
-    return pairs[:MAX_PAIRS_PER_EPISODE]
+            if len(pairs) == MAX_PAIRS_PER_EPISODE:
+                break
+    return pairs
 
 
 def utc_now() -> str:
@@ -163,17 +189,32 @@ def extract_one(
     episode: dict,
     timeout_s: int,
     run_id: str | None = None,
+    *,
+    record_refusal: bool = False,
 ) -> tuple[str, int]:
-    """Extract one episode; write its JSONL. Returns (episode_id, pair_count)."""
+    """Extract one episode; write its JSONL. Returns (episode_id, pair_count).
+
+    With ``record_refusal``, a request declined under the usage policy leaves
+    an empty marker holding the reply, so scheduled runs do not repeat it.
+    """
     transcript = Path(episode["transcript_path"]).read_text()
     started_at = utc_now()
     prompt = build_prompt(spec, episode, transcript)
     meta: dict = {}
-    if hasattr(backend, "complete_with_meta"):
-        response, meta = backend.complete_with_meta(prompt, timeout_s)
-    else:
-        response = backend.complete(prompt, timeout_s)
+    try:
+        if hasattr(backend, "complete_with_meta"):
+            response, meta = backend.complete_with_meta(prompt, timeout_s)
+        else:
+            response = backend.complete(prompt, timeout_s)
+    except RuntimeError as exc:
+        if not record_refusal or USAGE_POLICY not in str(exc):
+            raise
+        response = str(exc)
     pairs = parse_pairs(response)
+    # A broken attempt to supply JSONL is retryable. Only a reply without
+    # attempted pairs can legitimately mark an episode as empty.
+    if not pairs and '"messages"' in response:
+        raise ValueError("Malformed Q&A response, no usable pairs")
 
     provenance = {
         "podcast_slug": episode["podcast_slug"],
@@ -182,6 +223,8 @@ def extract_one(
         "model": getattr(backend, "model", None),
         "effort": getattr(backend, "effort", None),
         "prompt_sha256": hashlib.sha256(spec.encode("utf-8")).hexdigest(),
+        "resolved_models": meta.get("resolved_models", []),
+        "transcript_sha256": hashlib.sha256(transcript.encode("utf-8")).hexdigest(),
         "context_window": meta.get("context_window"),
         "usage": meta.get("usage"),
         "run_id": run_id,
@@ -242,11 +285,13 @@ def run_extract(
     retry_empty: bool = False,
     run_id: str | None = None,
     since: str | None = None,
+    study_only: bool = False,
 ) -> dict:
     spec = load_spec()
     run_id = run_id or default_run_id()
     pending = iter_pending(
-        db_path, out_root, source, limit, retry_empty=retry_empty, since=since
+        db_path, out_root, source, limit, retry_empty=retry_empty, since=since,
+        study_only=study_only,
     )
     stats = {
         "episodes": len(pending),
@@ -267,7 +312,10 @@ def run_extract(
     )
     with cf.ThreadPoolExecutor(max_workers=parallel) as pool:
         futures = {
-            pool.submit(extract_one, backend, spec, episode, timeout_s, run_id): episode
+            pool.submit(
+                extract_one, backend, spec, episode, timeout_s, run_id,
+                record_refusal=True,
+            ): episode
             for episode in pending
         }
         for future in cf.as_completed(futures):

@@ -49,15 +49,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="reparse: report what would change without writing anything.",
     )
 
+    add = subparsers.add_parser(
+        "add",
+        help="Add podcasts with their full history and keep them up to date.",
+        description=(
+            "Add each podcast, import its past episodes and collect new ones on "
+            "the usual schedule. Run it again without a name to resume."
+        ),
+    )
+    add.add_argument("podcast", nargs="*", help="Podcast name or RSS feed URL.")
+    add.add_argument(
+        "--workers", type=int, default=32, help="Concurrent Claude requests."
+    )
+
     extract = subparsers.add_parser(
         "extract", help="Extract training Q&A pairs from ready transcripts."
     )
     extract.add_argument("--backend", choices=["cli", "api"], default="cli")
-    extract.add_argument("--model", default=None, help="Backend model override.")
+    extract.add_argument("--model", default=None, help="Backend model override (default claude-opus-5-6).")
     extract.add_argument(
-        "--effort", default=None, help="Reasoning effort (cli backend only)."
+        "--effort", default=None, help="Effort level (default xhigh for claude-opus-5-6)."
     )
     extract.add_argument("--source", default=None, help="Restrict to one slug.")
+    extract.add_argument(
+        "--study-only",
+        action="store_true",
+        help="Limit extraction to the fixed study feeds, even with a larger local registry.",
+    )
     extract.add_argument("--limit", type=int, default=None)
     extract.add_argument("--parallel", type=int, default=4)
     extract.add_argument("--timeout", type=int, default=600)
@@ -170,6 +188,10 @@ def build_parser() -> argparse.ArgumentParser:
     train.add_argument("--adapter-dir", default=None)
     train.add_argument("--max-seq-length", type=int, default=2048)
     train.add_argument("--seed", type=int, default=42)
+    train.add_argument(
+        "--episode-groups", type=Path, default=None,
+        help="Keep episodes and matched repeats together using frozen episode groups.",
+    )
 
     eval_ = subparsers.add_parser(
         "eval", help="Score base vs adapter NLL on the test split."
@@ -185,6 +207,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args, passthrough = build_parser().parse_known_args()
+
+    if args.command == "add":
+        checkout = Path(__file__).resolve().parents[1]
+        if not (checkout / "ops/history_add.py").is_file():
+            raise SystemExit("loracast add needs a source checkout")
+        sys.path.insert(0, str(checkout))
+        from ops.history_add import main as add_podcasts
+
+        raise SystemExit(add_podcasts(args.podcast, workers=args.workers))
 
     if args.command == "train":
         from .train.run import DEFAULT_MODEL, run_train
@@ -202,6 +233,7 @@ def main() -> None:
                 max_seq_length=args.max_seq_length,
                 seed=args.seed,
                 extra_args=passthrough,
+                episode_groups=args.episode_groups,
             )
         )
 
@@ -295,6 +327,7 @@ def main() -> None:
             db_path=podcasts / "state.sqlite3",
             out_root=podcasts / (args.out_dir or "training_examples"),
             source=args.source,
+            study_only=args.study_only,
             limit=args.limit,
             parallel=args.parallel,
             timeout_s=args.timeout,

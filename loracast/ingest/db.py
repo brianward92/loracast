@@ -28,6 +28,14 @@ CREATE TABLE IF NOT EXISTS episodes (
     last_attempted_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS feed_transcripts (
+    episode_id TEXT NOT NULL,
+    url TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    language TEXT NOT NULL,
+    PRIMARY KEY (episode_id, url, mime, language)
+);
+
 CREATE INDEX IF NOT EXISTS idx_episodes_status ON episodes (pull_status);
 CREATE INDEX IF NOT EXISTS idx_episodes_podcast_slug ON episodes (podcast_slug);
 """

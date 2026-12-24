@@ -7,11 +7,14 @@ when the strategy produced nothing.
 
 from __future__ import annotations
 
+import json
 import sqlite3
+import subprocess
 from pathlib import Path
 
-from .asr import DEFAULT_FASTER_WHISPER_MODEL, load_whisper_model, transcribe_audio
+from . import parakeet
 from .adapters import get_adapter
+from .asr import DEFAULT_FASTER_WHISPER_MODEL, load_whisper_model, transcribe_audio
 from .fetch import log
 from .normalize import has_transcript_body, html_to_transcript_text
 from .official_apple import (
@@ -20,6 +23,7 @@ from .official_apple import (
     list_apple_episode_index,
 )
 from .official_video import (
+    YouTubeRateLimited,
     find_official_youtube_caption,
     list_official_youtube_entries,
 )
@@ -44,6 +48,14 @@ def run_strategy(
     pipeline, conn: sqlite3.Connection, source: dict, episode: dict, strategy: str
 ) -> dict | None:
     try:
+        if strategy == "official_inline":
+            from .embedded import from_page
+
+            return from_page(pipeline, conn, source, episode)
+        if strategy == "rss_transcript":
+            from .syndicated import from_feed
+
+            return from_feed(pipeline, conn, source, episode)
         if strategy == "official_site":
             return try_official_site(pipeline, conn, source, episode)
         if strategy == "official_youtube":
@@ -54,6 +66,11 @@ def run_strategy(
             return try_asr(pipeline, conn, source, episode)
         return None
     except Exception as exc:  # noqa: BLE001
+        if isinstance(exc, YouTubeRateLimited):
+            pipeline.youtube_rate_limited = True
+            log(
+                "YouTube requested backoff. Deferring further caption requests until the next run."
+            )
         record_attempt(
             conn=conn,
             episode_id=episode["episode_id"],
@@ -127,9 +144,15 @@ def try_official_youtube(
     pipeline, conn: sqlite3.Connection, source: dict, episode: dict
 ) -> dict | None:
     slug = source["slug"]
+    if not (source.get("youtube_channel_handle") or source.get("youtube_playlist_url")):
+        return None
+    if pipeline.youtube_rate_limited:
+        return None
     if slug not in pipeline.youtube_entries_cache:
         try:
             pipeline.youtube_entries_cache[slug] = list_official_youtube_entries(source)
+        except YouTubeRateLimited:
+            raise
         except Exception as exc:  # noqa: BLE001
             # Cache the failure so we don't reattempt the same broken
             # playlist/channel listing once per episode for the rest of the
@@ -261,6 +284,45 @@ def try_asr(
             note="audio unavailable for asr",
         )
         return None
+    if source.get("asr_backend") == "parakeet_mlx":
+        try:
+            result = parakeet.transcribe(
+                Path(audio_path), episode.get("duration_seconds")
+            )
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            subprocess.SubprocessError,
+        ) as exc:
+            # Record a short local diagnostic. Avoid emitting subprocess arguments,
+            # transcript fragments or audio URLs into scheduler logs.
+            record_attempt(
+                conn,
+                episode["episode_id"],
+                "asr_parakeet_mlx",
+                episode.get("audio_url"),
+                "error",
+                error=type(exc).__name__,
+                note="local decoder unavailable or rejected, falling back to Whisper",
+                audio_path=audio_path,
+                is_machine_generated=True,
+            )
+        else:
+            result["artifact_path"] = str(
+                write_raw_artifact(
+                    pipeline.artifact_dir,
+                    episode=episode,
+                    suffix=".json",
+                    content=json.dumps(result.pop("raw"), ensure_ascii=False),
+                    namespace="asr",
+                )
+            )
+            result["audio_path"] = audio_path
+            result["source_url"] = episode.get("audio_url")
+            return result
+
     model_name = source.get("asr_model") or DEFAULT_FASTER_WHISPER_MODEL
     if model_name not in pipeline.asr_model_cache:
         log(f"asr loading model={model_name}")

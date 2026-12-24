@@ -204,7 +204,10 @@ reasoning on new problems at a fixed answer-token budget?
    [`assign_split`](../loracast/train/build_dataset.py) with
    `podcast:{podcast_slug}:{episode_id}`, seed 42 and 70/20/10 ratios.
    Preserve the pair index for tracking. This is a proposed manifest.
-   The current builder splits on individual pairs.
+   The default builder splits on individual pairs. The
+   [grouped option](../README.md#keep-related-episodes-together) also
+   keeps detected repeats in a single split. Recount the resulting groups
+   before using that option for a new comparison.
 2. **Match the training budgets.** The resulting 1,195 episodes split
    into 815 train, 239 validation and 141 test. Training contains 646,666
    Opus and 713,234 Fable raw answer tokens. Review 50 candidate swaps

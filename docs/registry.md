@@ -88,16 +88,58 @@ Restrict a run to one source with `loracast ingest run --source example-show`
 | `homepage_url` | optional | string | unset | Fallback episode URL, used when an RSS item has no `<link>` and no usable embedded URL. Without it those episodes get a null episode URL, and `official_site` has no page to read. |
 | `preferred_episode_url_domains` | optional | list of strings | `[]` | Only used when an RSS item has no `<link>`. LoRACast then scans the item's text for `http(s)` URLs and takes the first one whose hostname is in this list. An empty list disables the scan entirely. |
 | `require_title_match_for_embedded_episode_url` | optional | boolean | `false` | Tightens the scan above. When true, a candidate URL is accepted only if the last segment of its path shares at least two tokens of 4 or more characters with the episode title. |
+| `published_since` | optional | quoted ISO timestamp | unset | Include releases from this instant through the time of discovery. Supply an explicit UTC offset. Undated and future items wait until they have a valid publication time in range. |
+| `exclude_title_prefixes` | optional | list of strings | `[]` | Skip titles starting with these words. Matching ignores case, markup and punctuation. |
+| `exclude_description_prefixes` | optional | list of strings | `[]` | Apply the same rule to the opening words of an RSS description. |
+| `exclude_episode_ids` | optional | list of strings | `[]` | Skip individual releases by their 16-character local episode ID. |
+| `exclude_duplicates_from` | optional | list of registered slugs | `[]` | Give these feeds priority over this one if their entries match by identity, audio path, long title or distinctive opening description. |
+
+Discovery applies these rules before a per-source limit or database write.
+Existing episodes stay in place. A fixed start date survives missed runs.
+Compared feeds are read once per run, even when selected through
+`--source`. Only requested sources get written. A missing comparison
+feed defers the dependent source. Comparisons use feed metadata, so a
+later repost or a complete rewrite can escape detection. Snapshot imports
+apply the same eligibility rules to their own registry and frozen feeds.
 
 ### Transcript acquisition
 
 | key | required | type | default | what it does |
 |---|---|---|---|---|
-| `strategy_order` | optional | list of strings | see "Strategy order" below | Orders online methods for this show. Use `official_site`, `official_youtube` or `apple_podcasts`. The pipeline handles `asr` separately. It skips unrecognized names. |
+| `strategy_order` | optional | list of strings | see "Strategy order" below | Orders online methods for this show. Use `rss_transcript`, `official_inline`, `official_site`, `official_youtube` or `apple_podcasts`. Local `asr` runs separately. The registry rejects unknown and duplicate method names. |
 | `official_youtube_only` | optional | boolean | `false` | Drops `official_site` from the default order, leaving `official_youtube` then `asr`. It also makes `official_site` return nothing even if your own `strategy_order` names it. Use it for shows that publish no transcript page. |
 | `transcript_link_keywords` | optional | list of strings | `[]` | Lowercase substrings matched against the visible text of `<a>` links on the episode page. The first link whose text contains any of them, and whose host passes `allowed_domains`, is fetched as the transcript. **With an empty list nothing ever matches, so `official_site` can never succeed.** Links whose final path segment is `transcript`, `transcripts`, or empty are skipped as site landing pages rather than per-episode transcripts. |
 | `allowed_domains` | optional | list of strings | `[]` (no restriction) | Exact hostname allowlist. Transcript link candidates on other hosts are skipped during link resolution, and a transcript URL outside the list aborts that episode with `domain not allowed by source policy`. Matching is an exact string comparison against the URL host, so it is not a suffix match: list `example.com` and `www.example.com` separately if you need both. |
-| `forbidden_terms` | optional | list of strings | `[]` | Case-insensitive substrings searched in the fetched episode page HTML and transcript page HTML. If any term is present, that episode's acquisition aborts with `source policy violation`. This runs on the `official_site` strategy only. |
+| `forbidden_terms` | optional | list of strings | `[]` | Case-insensitive substrings searched in the fetched episode page HTML and transcript page HTML. If any term is present, that episode's acquisition aborts with `source policy violation`. Applies to publisher pages and linked feed transcripts. |
+
+### Direct and embedded transcripts
+
+For a feed that links to its own transcripts, prefer the direct link. Each
+item's podcast namespace transcript links and Atom links with
+`rel="transcript"` are refreshed at discovery. Matching language tags
+take precedence over untagged versions. Within each group, the collector
+tries SRT, WebVTT, Podcast JSON segments and plain text, in that order.
+It rejects malformed timestamps, implausible lengths, HTML and files larger
+than 8 MiB. A rejected file leaves the remaining methods available.
+
+`transcript_domains` lists exact HTTPS hosts for those files and all
+redirects. It defaults to the feed host. Set `allowed_domains` for
+`official_inline` to read a single marked transcript on the episode page.
+Supported markup includes `itemprop="transcript"` and a `transcript`
+property on an episode or media object in JSON-LD. Ambiguous bodies and
+generic show homepages are skipped.
+
+```toml
+[[sources]]
+slug = "sample"
+name = "Sample"
+adapter = "rss_html"
+feed_url = "https://feeds.example.org/show.rss"
+strategy_order = ["rss_transcript", "official_inline", "asr"]
+transcript_domains = ["text.example.org"]
+allowed_domains = ["www.example.org"]
+language = "en"
+```
 
 ### YouTube captions
 
@@ -114,7 +156,11 @@ nothing.
 A candidate video is accepted when its title similarity to the RSS episode
 title is at least 0.72. A video whose duration is within 60 seconds of the
 feed's `itunes:duration` is promoted to a confident match, provided its title
-similarity is already at least 0.55.
+similarity is already at least 0.55. For an episode of at least three
+minutes, a known video runtime outside 65% to 145% of the RSS runtime
+disqualifies it. Captions must contain 30 to 330 words per audio minute.
+An HTTP 429 suspends further YouTube requests for the rest of the run.
+Local audio transcription and other methods remain available.
 
 ### Apple Podcasts (opt-in)
 
@@ -128,15 +174,22 @@ are matched to Apple's episode index by title similarity (at least 0.72) and
 a release date within 2 days. Apple transcripts are machine-generated, so
 LoRACast records them as such and keeps looking for an official transcript.
 
-### Whisper ASR
+### Local speech recognition
 
 | key | required | type | default | what it does |
 |---|---|---|---|---|
+| `asr_backend` | optional | string | `"faster_whisper"` | Choose `"parakeet_mlx"` for local Apple Silicon inference followed by Whisper on failure. |
 | `asr_model` | optional | string | `"base.en"` | faster-whisper model name for this source, for example `"small.en"` or `"medium.en"`. Larger models are more accurate and much slower. |
 | `language` | optional | string | `"en"` | Language code passed to faster-whisper. |
 
 ASR needs the `asr` extra (`pip install 'loracast[asr]'`) and, for sane
 performance on long episodes, `ffmpeg` on `PATH`.
+
+The optional [MLX engine](../ops/README.md#optional-gpu-transcription-on-apple-silicon)
+runs offline in a separate Python environment. It preserves the original
+recording digest, the model revision and the timed segments. If the model
+or runtime is missing or the output fails validation, the pipeline records
+the failed attempt and tries Whisper with the same audio file.
 
 ## Strategy order
 
